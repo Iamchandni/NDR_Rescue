@@ -2,16 +2,16 @@
 
 ## Implementation status
 
-The application-side work for Phases 1 through 5 is implemented against local PostgreSQL/Redis services, a seeded mock TMS, and a mock messaging sink. This is a runnable local pilot scaffold, not a live Dellivery pilot: Phase 0's contract gate remains open, so the live adapter and customer messaging channel are intentionally absent. Phase 5 runtime acceptance is also open until PostgreSQL, Redis, and the frontend can be exercised in an environment with the required services and dependencies.
+Application work through the local pilot is implemented against SQLite and mock TMS/channel adapters. This is not a deployed Dellivery pilot: Phase 0's TMS contract gate is open, and live TMS and customer channel integrations are disabled. Docker runtime and browser build acceptance remain open.
 
 | Phase | Local implementation | Live or runtime status |
 |---|---|---|
 | 0. Contract and artifact review | Source pack reviewed; assumptions and gaps documented | Dellivery API contract and operational policy sign-off pending |
-| 1. Foundation | API, schema, migrations, auth, encryption, worker, console scaffold | Migration and Compose startup not run; Docker daemon unavailable |
+| 1. Foundation | API, SQLite schema, auth, encryption, worker, static console serving | Compose runtime not run; Docker daemon unavailable |
 | 2. TMS and ingestion | Safe generic transport, rate limiter, operation ledger, mock adapter, polling, outbox | Live adapter blocked on verified paths, payloads, auth, and reconciliation contract |
 | 3. Conversations and safety | Deterministic policy, local extraction, masking, templates, STOP, takeover | Live LLM and TMS actions disabled; masking recall not established over the full corpus |
-| 4. Console and evaluation | Operations API/UI, evaluation routes and structured scorer | Gold data validates (300 cases); prediction metrics are unscored without predictions |
-| 5. Verification and pilot readiness | Unit/integration coverage and deployment/runbook notes | PostgreSQL integration, frontend build, and end-to-end Compose flow remain unverified |
+| 4. Console and evaluation | Operations API/UI, evaluation hooks, fixed-clock replay and structured scorer | 300-case replay ran: 67.7% action accuracy; 0 safety and duplicate-write failures; address field accuracy remains low |
+| 5. Verification and pilot readiness | Tests, Docker single-service packaging, runbook and gap documentation | Docker build/runtime, browser build, live TMS and live channel remain unverified |
 
 ## Phase 0: contract and artifact review (source review complete; TMS contract pending)
 
@@ -28,11 +28,11 @@ The application-side work for Phases 1 through 5 is implemented against local Po
 
 ### Progress
 
-- API/configuration shell, PostgreSQL model metadata, initial migration, worker loop, authenticated operations API, encrypted message storage, and operations console are present.
+- API/configuration shell, SQLite model metadata, initial migration, worker loop, authenticated operations API, encrypted message storage, and operations console are present.
 - Persistent tables cover NDRs, conversations/messages/state, outcomes, encrypted TMS credentials, TMS operations, append-only timeline, opt-outs, assignments, scheduled jobs, and evaluation runs/cases.
 - Tenant-scoped bearer tokens and role checks protect operations APIs. Customer messages, structured state/outcomes, evaluation cases, and TMS keys use AES-GCM ciphertext; opt-out identity uses a tenant-scoped HMAC.
-- 27 unit tests pass; one PostgreSQL integration test is present and skips unless `TEST_DATABASE_URL` is configured. Python compilation and `docker compose config` pass.
-- Runtime migration and PostgreSQL readiness remain unverified because the Docker daemon is unavailable and local `psycopg` is missing. The frontend build remains unverified because npm dependencies are not cached.
+- 38 tests pass; one PostgreSQL integration test is skipped without `TEST_DATABASE_URL`. Python compilation and `docker compose config --quiet` pass.
+- Compose uses one FastAPI/SQLite service and a persistent named volume. Docker runtime and the frontend build remain unverified because Docker is unavailable and npm dependencies are not cached.
 
 ## Phase 2: TMS adapter and ingestion
 
@@ -43,8 +43,8 @@ The application-side work for Phases 1 through 5 is implemented against local Po
 ### Progress
 
 - Generic HTTP transport is implemented without endpoint paths. Safe reads retry on transient failures; writes retry only with a non-empty idempotency key and reuse the same key. `Retry-After`, exponential backoff, and jitter are supported.
-- A Redis-backed atomic rolling-window limiter is implemented at 30 requests per 60 seconds, keyed by a hash of the credential so the API key is not used in Redis key names.
-- The operation ledger has locked state transitions, leased claims, and expired-claim-to-uncertain handling. It never puts an expired claim back in the send queue.
+- A per-key rolling-window limiter is implemented at 30 requests per 60 seconds; key identity is hashed and kept out of logs. Conversation work takes priority over polling.
+- The operation ledger has locked state transitions, leased claims, expired-claim-to-uncertain handling, a per-NDR logical re-attempt constraint, and canonical idempotency keys.
 - Tests cover retry timing, repeated idempotent write after timeout, no retry for a non-idempotent write timeout, hashed limiter key, and uncertain-operation transition rules.
 - **Still blocked:** endpoint paths, auth/header construction, NDR pagination shape, shipment lookup, serviceability, payment, RTO, opt-out, and TMS reconciliation. No live TMS call is enabled.
 - A local mock adapter, 50-record pagination, encrypted tenant credentials, all-pages polling, NDR dedupe, mock idempotent writes, and a local mock message sink are implemented. The mock sink never contacts customers.
@@ -76,7 +76,7 @@ The application-side work for Phases 1 through 5 is implemented against local Po
 - Operations APIs and UI cover filtered inbox, conversation detail, encrypted messages, outcome, timeline, assignment, takeover/release, AI pause/resume, manual queueing, and persisted metrics.
 - Evaluation endpoints are included only when `EVALUATION_MODE=true`; they use the local mock TMS and match the requested request/response shape. Supplied sandbox keys are encrypted at rest and not logged.
 - Added structured scoring for action, address, pincode, slot/day, language, confirmation, STOP, reminders, TMS action, and duplicate writes. Natural-language response text is not compared.
-- All 300 gold cases validate. A score report still needs pipeline predictions; none are available yet.
+- The fixed-clock `python -m eval.run` replay produced predictions for all 300 records. Action accuracy is 67.7%; address line and landmark accuracy are 23.6%, pincode accuracy 36.4%, and slot/day accuracy 75.3%. Safety failures and duplicate-write failures are both zero. Mismatches are retained in ignored local reports.
 
 ## Phase 5: verification and pilot readiness
 
@@ -87,10 +87,9 @@ The application-side work for Phases 1 through 5 is implemented against local Po
 
 ### Progress
 
-- Added unit coverage for policy, multilingual local extraction, STOP/confirmation, serviceability, mock pagination/idempotency, transport retries, PII masking, auth, and evaluation schema/metrics.
-- Added a PostgreSQL constraint integration test; it was skipped because `TEST_DATABASE_URL` is not configured. The local test result is 27 passed, 1 skipped.
-- The full 300-case dataset validates, but there is no configured live LLM provider and no prediction artifact, so outcome accuracy is not yet measured.
-- Docker Compose configuration validates, but runtime services and the React build were not verified: Docker daemon is unavailable and npm dependencies are not cached.
+- Tests cover policy, multilingual local extraction, STOP/confirmation, serviceability, mock pagination/idempotency, transient HTTP errors and total budget, PII masking, auth, and evaluation. Current suite result is 38 passed, 1 skipped.
+- The fixed-clock replay covers all 300 records; exact metrics are printed and saved by `python -m eval.run`. Address-field extraction remains a material accuracy gap.
+- `docker compose config --quiet` passes. Docker build/runtime and React production build were not run successfully in this environment (Docker daemon unavailable; npm dependencies unavailable offline).
 - Public GitHub publication and live TMS/channel integration remain blocked by missing credentials/contracts.
 
 ## Acceptance criteria
@@ -104,4 +103,4 @@ The application-side work for Phases 1 through 5 is implemented against local Po
 
 ## Known blockers at plan creation
 
-The supplied TMS host/API docs could not be accessed by available web/network tools. The pack README documents sandbox bootstrap as `POST /v1/sandbox/tenants` and confirms 50 NDR records per page, a webhook that may drop events, a 30-requests/minute/key limit, and support for the `Idempotency-Key` header. These facts do not define remaining endpoint contracts or safe uncertain-write reconciliation. The full gold dataset is available locally. Live TMS writes, real serviceability/scheduling/payment/RTO/opt-out, and lost-response reconciliation remain blocked; local behavior uses explicitly labeled mocks. The Docker daemon and frontend dependency cache are unavailable, so Compose runtime and browser build verification are open.
+The supplied TMS host/API docs could not be accessed by available web/network tools. The pack README confirms 50 NDR records per page, a possibly lossy webhook, a 30-requests/minute/key limit, and support for the `Idempotency-Key` header, but does not establish actual endpoint response bodies or safe lost-response reconciliation. Live TMS reads/writes, serviceability, scheduling, payment, RTO, opt-out, and WhatsApp delivery remain blocked; local behavior uses mocks. Docker daemon and frontend dependency cache are unavailable, so container startup and browser build verification are open. No deploy target or GitHub publishing credentials were supplied.

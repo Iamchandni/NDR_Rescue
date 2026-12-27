@@ -1,81 +1,29 @@
-services:
-  db:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: ndr_rescue
-      POSTGRES_USER: ndr
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ndr_local_only}
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ndr -d ndr_rescue"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis_data:/data
-
-  api:
+﻿services:
+  ndr-rescue:
     build: .
+    restart: unless-stopped
     environment:
-      APP_ENV: development
-      DATABASE_URL: postgresql+psycopg://ndr:${POSTGRES_PASSWORD:-ndr_local_only}@db:5432/ndr_rescue
-      REDIS_URL: redis://redis:6379/0
-      EVALUATION_MODE: "false"
-      OPS_TOKENS: ${OPS_TOKENS:-local-dev-token|ops_admin|local-admin|local}
-      MESSAGE_ENCRYPTION_KEY: ${MESSAGE_ENCRYPTION_KEY:-}
-      CUSTOMER_IDENTITY_HMAC_KEY: ${CUSTOMER_IDENTITY_HMAC_KEY:-}
+      APP_ENV: ${APP_ENV:-pilot}
+      DATABASE_URL: sqlite:////app/runtime/ndr_rescue.db
+      OPS_TOKENS: ${OPS_TOKENS:?Set an ops token before starting}
+      MESSAGE_ENCRYPTION_KEY: ${MESSAGE_ENCRYPTION_KEY:?Set a 32-byte URL-safe base64 key before starting}
+      CUSTOMER_IDENTITY_HMAC_KEY: ${CUSTOMER_IDENTITY_HMAC_KEY:?Set an identity HMAC key before starting}
       TMS_MODE: ${TMS_MODE:-mock}
-      TMS_SEED_FILE: /data/ndr_events.jsonl
+      TMS_SEED_FILE: /app/data/ndr_events.jsonl
+      EVAL_HOOKS: ${EVAL_HOOKS:-0}
       MOCK_TMS_TIMEZONE: ${MOCK_TMS_TIMEZONE:-Asia/Kolkata}
-      REMINDER_DELAY_MINUTES: ${REMINDER_DELAY_MINUTES:-}
+      REMINDER_DELAY_MINUTES: ${REMINDER_DELAY_MINUTES:-30}
+      DESK_ESCALATION_DELAY_MINUTES: ${DESK_ESCALATION_DELAY_MINUTES:-60}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_COST_PER_REQUEST_INR: ${LLM_COST_PER_REQUEST_INR:-0.05}
+      CHANNEL_COST_PER_MESSAGE_INR: ${CHANNEL_COST_PER_MESSAGE_INR:-0.20}
     volumes:
-      - "${NDR_SEED_DIR:-./data}:/data:ro"
+      - "${NDR_SEED_DIR:-./data}:/app/data:ro"
+      - runtime_data:/app/runtime
     ports:
       - "8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_started
-
-  worker:
-    build: .
-    command: ["python", "-m", "ndr_rescue.worker"]
-    environment:
-      APP_ENV: development
-      DATABASE_URL: postgresql+psycopg://ndr:${POSTGRES_PASSWORD:-ndr_local_only}@db:5432/ndr_rescue
-      REDIS_URL: redis://redis:6379/0
-      OPS_TOKENS: ${OPS_TOKENS:-local-dev-token|ops_admin|local-admin|local}
-      MESSAGE_ENCRYPTION_KEY: ${MESSAGE_ENCRYPTION_KEY:-}
-      CUSTOMER_IDENTITY_HMAC_KEY: ${CUSTOMER_IDENTITY_HMAC_KEY:-}
-      TMS_MODE: ${TMS_MODE:-mock}
-      TMS_SEED_FILE: /data/ndr_events.jsonl
-      MOCK_TMS_TIMEZONE: ${MOCK_TMS_TIMEZONE:-Asia/Kolkata}
-      REMINDER_DELAY_MINUTES: ${REMINDER_DELAY_MINUTES:-}
-    volumes:
-      - "${NDR_SEED_DIR:-./data}:/data:ro"
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_started
-
-  web:
-    build: ./web
-    ports:
-      - "5173:5173"
-    environment:
-      VITE_API_BASE_URL: http://localhost:8000
-    depends_on:
-      - api
 
 volumes:
-  postgres_data:
-  redis_data:
+  runtime_data:
