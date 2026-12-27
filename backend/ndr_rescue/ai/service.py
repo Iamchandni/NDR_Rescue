@@ -1,5 +1,7 @@
+from datetime import date
+
 from ndr_rescue.ai.safety import PiiMasker
-from ndr_rescue.domain.conversation import ExtractedTurn, LanguageUnderstandingProvider
+from ndr_rescue.domain.conversation import ExtractedTurn, Intent, LanguageUnderstandingProvider
 
 
 class SafeLanguageUnderstanding:
@@ -16,20 +18,40 @@ class SafeLanguageUnderstanding:
         reason_code: str,
         conversation_phase: str,
         prior_language: str | None,
+        today: date | None = None,
     ) -> ExtractedTurn:
         masked = self.masker.mask(message)
+        local_fields = self.masker.extract_sensitive_fields_locally(message)
+        address_collection = reason_code == "ADDRESS_ISSUE"
+        address_in_message = any(
+            (local_fields.address_line, local_fields.house_number, local_fields.landmark, local_fields.pincode)
+        )
         provider_context = {
             "reason_code": reason_code,
             "conversation_phase": conversation_phase,
             "prior_language": prior_language,
+            "today": today.isoformat() if today else None,
         }
-        extracted = await self.provider.extract(masked.text, provider_context)
-        local_fields = self.masker.extract_sensitive_fields_locally(message)
+        if address_collection or address_in_message:
+            extracted = ExtractedTurn(
+                language=self._local_language(message, prior_language),
+                intent=Intent.ADDRESS_CORRECTION,
+            )
+        else:
+            extracted = await self.provider.extract(masked.text, provider_context)
         return extracted.model_copy(
             update={
-                "address_line": local_fields.address_line or masked.restore(extracted.address_line),
-                "house_number": local_fields.house_number or masked.restore(extracted.house_number),
-                "landmark": local_fields.landmark or masked.restore(extracted.landmark),
-                "pincode": local_fields.pincode or masked.restore(extracted.pincode),
+                "address_line": local_fields.address_line,
+                "house_number": local_fields.house_number,
+                "landmark": local_fields.landmark,
+                "pincode": local_fields.pincode,
             }
         )
+
+    @staticmethod
+    def _local_language(message: str, prior: str | None) -> str:
+        if any("\u0b80" <= char <= "\u0bff" for char in message):
+            return "ta"
+        if any("\u0900" <= char <= "\u097f" for char in message):
+            return "hi"
+        return prior if prior in {"en", "hi", "hinglish", "ta"} else "en"

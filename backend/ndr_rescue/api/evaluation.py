@@ -116,7 +116,7 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
                     ),
                 )
             )
-            text = initial_message(conversation.language)
+            text = initial_message(conversation.language, ndr.reason_code)
             store_message(
                 session,
                 conversation=conversation,
@@ -149,7 +149,7 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
                     associated_data=f"{tenant_id}:{conversation.id}:{latest.id}".encode(),
                 )
                 if latest and latest.body_ciphertext
-                else initial_message(conversation.language)
+                else initial_message(conversation.language, ndr.reason_code)
             )
         try:
             store_mock_credential(session, tenant_id, api_key)
@@ -187,5 +187,6 @@ async def deliver_customer_message(
             adapter=adapter,
             api_key=api_key,
             today_in_tms_timezone=datetime.now(timezone).date(),
+            now_in_tms_timezone=datetime.now(timezone),
         )
     return {"messages": [{"text": reply}]} if reply is not None else {"messages": []}

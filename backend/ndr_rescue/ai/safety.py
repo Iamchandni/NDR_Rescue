@@ -14,8 +14,9 @@ ADDRESS_CUE_PATTERN = re.compile(
     r"(?=\s*(?:pincode|pin)\b|[.!?;\n]|$)"
 )
 NAME_PATTERN = re.compile(
-    r"(?i)\b(?:my name is|name is|i am|this is)\s+([A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,2})"
+    r"(?i)\b(?:my name is|name is|i am|i'm|this is)\s+([A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,2})"
 )
+CAPITALIZED_NAME_PATTERN = re.compile(r"(?<!\w)(?:[A-Z][a-z'-]+\s+){1,2}[A-Z][a-z'-]+(?!\w)")
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,9 @@ class PiiMasker:
                 match.group(1), replace_match(match, "NAME", match.group(1)), 1
             ),
             masked,
+        )
+        masked = CAPITALIZED_NAME_PATTERN.sub(
+            lambda match: replace_match(match, "NAME"), masked
         )
         return MaskedText(masked, private_values)
 

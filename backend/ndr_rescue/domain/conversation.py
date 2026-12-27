@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 import re
 from typing import Protocol
@@ -27,6 +27,7 @@ class Intent(StrEnum):
     HUMAN = "human"
     REFUSE = "refuse"
     UNKNOWN = "unknown"
+    NO_PROMISE = "no_promise"
 
 
 class ResolutionAction(StrEnum):
@@ -92,6 +93,7 @@ class ConversationContext:
     pending_action: ResolutionAction | None = None
     pending_outcome: dict[str, str | int] | None = None
     reminder_count: int = 0
+    redirect_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -116,8 +118,15 @@ def detect_customer_controls(message: str) -> CustomerControls:
     """Recognize high-impact controls locally from whole-message phrases."""
     normalized = re.sub(r"[\s.!?,;:।]+", " ", message.casefold()).strip()
     stop_phrases = {
+        "stop",
+        "please stop",
         "unsubscribe",
         "stop messaging",
+        "stop messages",
+        "band karo",
+        "message mat bhejo",
+        "msg mat bhejo",
+        "ab message mat bhejo",
         "do not message me",
         "dont message me",
         "please stop",
@@ -169,13 +178,25 @@ def detect_customer_controls(message: str) -> CustomerControls:
         "இல்லை",
     }
     return CustomerControls(
-        stop=normalized in stop_phrases or re.search(r"\bstop\b", message, re.IGNORECASE) is not None,
+        stop=normalized in stop_phrases,
         confirmed=normalized in confirm_phrases,
         rejected=normalized in reject_phrases,
     )
 
 
-def validate_reattempt(day_offset: int, slot: DeliverySlot, today: date) -> date:
+SLOT_END_HOUR = {
+    DeliverySlot.MORNING: 12,
+    DeliverySlot.AFTERNOON: 17,
+    DeliverySlot.EVENING: 22,
+}
+
+
+def validate_reattempt(
+    day_offset: int,
+    slot: DeliverySlot,
+    today: date,
+    now_local: datetime | None = None,
+) -> date:
     if day_offset not in {0, 1, 2, 3}:
         raise ValueError("Re-attempt must be scheduled today through three days ahead")
     attempt_date = today + timedelta(days=day_offset)
@@ -183,6 +204,8 @@ def validate_reattempt(day_offset: int, slot: DeliverySlot, today: date) -> date
         raise ValueError("Sunday re-attempts are not allowed")
     if slot not in set(DeliverySlot):
         raise ValueError("Unsupported delivery slot")
+    if day_offset == 0 and now_local and now_local.hour >= SLOT_END_HOUR[slot]:
+        raise ValueError("The selected delivery slot has already passed today")
     return attempt_date
 
 
@@ -211,6 +234,7 @@ def process_turn(
     today_in_tms_timezone: date,
     pincode_serviceable: bool | None = None,
     controls: CustomerControls | None = None,
+    now_local: datetime | None = None,
 ) -> Decision:
     """Apply policy only. The caller persists this decision and owns any TMS call."""
     controls = controls or CustomerControls()
@@ -237,7 +261,7 @@ def process_turn(
         context.phase = ConversationPhase.ESCALATED
         return Decision(context.phase, "human_requested", escalate=True)
 
-    if turn.abusive or turn.intent == Intent.REFUSE:
+    if turn.abusive:
         context.phase = ConversationPhase.CLOSED_REFUSED
         return Decision(context.phase, "close_politely")
 
@@ -260,6 +284,15 @@ def process_turn(
     if context.reason == NdrReason.CUSTOMER_REFUSED:
         return _process_refusal(context, turn, today_in_tms_timezone, controls.confirmed)
 
+    if turn.intent == Intent.REFUSE:
+        context.phase = ConversationPhase.AWAITING_CONFIRMATION
+        context.pending_action = ResolutionAction.RTO
+        context.pending_outcome = {}
+        return Decision(context.phase, "confirm_rto_request")
+
+    if turn.intent == Intent.NO_PROMISE:
+        return Decision(context.phase, "no_promise")
+
     if context.reason == NdrReason.COD_NOT_READY or turn.intent == Intent.PREPAID:
         if turn.intent != Intent.PREPAID:
             return Decision(context.phase, "offer_authorized_prepaid_flow")
@@ -272,9 +305,7 @@ def process_turn(
         if turn.day_offset is None or turn.slot is None:
             return Decision(ConversationPhase.RESOLVING, "ask_date_or_slot")
         try:
-            attempt_date = validate_reattempt(
-                turn.day_offset, turn.slot, today_in_tms_timezone
-            )
+            attempt_date = validate_reattempt(turn.day_offset, turn.slot, today_in_tms_timezone, now_local)
         except ValueError:
             return Decision(ConversationPhase.RESOLVING, "ask_valid_date_or_slot")
         details = {"day_offset": turn.day_offset, "slot": turn.slot.value}
@@ -283,7 +314,11 @@ def process_turn(
         details["scheduled_date"] = attempt_date.isoformat()
         return _proposal(context, ResolutionAction.REATTEMPT, details, controls.confirmed)
 
-    return Decision(context.phase, "continue_reason_discovery")
+    if context.redirect_count == 0:
+        context.redirect_count = 1
+        return Decision(context.phase, "redirect_to_delivery")
+    context.phase = ConversationPhase.ESCALATED
+    return Decision(context.phase, "human_requested", escalate=True)
 
 
 def _process_address(
@@ -299,8 +334,12 @@ def _process_address(
     address_line = str(context.collected.get("address_line", ""))
     landmark = str(context.collected.get("landmark", ""))
     pincode = str(context.collected.get("pincode", ""))
-    if not address_line or not landmark or not pincode:
-        return Decision(ConversationPhase.RESOLVING, "ask_missing_address_details")
+    if not address_line:
+        return Decision(ConversationPhase.RESOLVING, "ask_address_line")
+    if not landmark:
+        return Decision(ConversationPhase.RESOLVING, "ask_landmark")
+    if not pincode:
+        return Decision(ConversationPhase.RESOLVING, "ask_pincode")
     try:
         validate_address(
             address_line=address_line,
@@ -345,6 +384,11 @@ def _process_refusal(
         return Decision(ConversationPhase.RESOLVING, "ask_re_attempt_preference")
     if turn.intent == Intent.HOUSEHOLD_NOT_ORDERED or turn.household_ordered is False:
         return _proposal(context, ResolutionAction.RTO, {}, confirmed)
+    if turn.intent == Intent.REFUSE:
+        context.phase = ConversationPhase.AWAITING_CONFIRMATION
+        context.pending_action = ResolutionAction.RTO
+        context.pending_outcome = {}
+        return Decision(context.phase, "confirm_rto_request")
     if turn.intent == Intent.NEVER_ORDERED:
         return Decision(ConversationPhase.RESOLVING, "ask_if_household_member_ordered")
     return Decision(context.phase, "ask_if_household_member_ordered")

@@ -7,7 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ndr_rescue.ai.local_provider import RuleBasedLocalProvider
-from ndr_rescue.ai.service import SafeLanguageUnderstanding
+from ndr_rescue.ai.openai_compatible import FallbackLanguageUnderstanding, OpenAICompatibleProvider
+from ndr_rescue.ai.workflow import turn_workflow
 from ndr_rescue.config import get_settings
 from ndr_rescue.domain.conversation import (
     ConversationContext,
@@ -17,7 +18,6 @@ from ndr_rescue.domain.conversation import (
     NdrReason,
     ResolutionAction,
     detect_customer_controls,
-    process_turn,
 )
 from ndr_rescue.messaging.templates import response_text
 from ndr_rescue.models import (
@@ -75,8 +75,14 @@ def store_message(
     return message
 
 
-def initial_message(language: str | None) -> str:
-    return response_text(language, "initial")
+def initial_message(language: str | None, reason_code: str | None = None) -> str:
+    opening_code = {
+        "ADDRESS_ISSUE": "ask_address_line",
+        "COD_NOT_READY": "offer_authorized_prepaid_flow",
+        "CUSTOMER_REFUSED": "ask_re_attempt_preference",
+        "FUTURE_DELIVERY_REQUESTED": "ask_date_or_slot",
+    }.get(reason_code, "initial")
+    return response_text(language, opening_code)
 
 
 async def handle_customer_message(
@@ -87,6 +93,7 @@ async def handle_customer_message(
     adapter: MockTmsAdapter,
     api_key: str,
     today_in_tms_timezone,
+    now_in_tms_timezone=None,
 ) -> str | None:
     state = session.scalar(
         select(ConversationState)
@@ -177,32 +184,48 @@ async def handle_customer_message(
         ),
         pending_outcome=fields.get("pending_outcome"),
         reminder_count=int(fields.get("reminder_count", 0)),
+        redirect_count=int(fields.get("redirect_count", 0)),
     )
-    provider = SafeLanguageUnderstanding(RuleBasedLocalProvider())
-    turn = await provider.extract(
-        text,
-        reason_code=state.reason_code,
-        conversation_phase=state.state,
-        prior_language=conversation.language,
+    settings = get_settings()
+    local_provider = RuleBasedLocalProvider()
+    provider = local_provider
+    if settings.llm_base_url and settings.llm_model and settings.llm_api_key.get_secret_value():
+        provider = FallbackLanguageUnderstanding(
+            OpenAICompatibleProvider(
+                settings.llm_base_url,
+                settings.llm_api_key.get_secret_value(),
+                settings.llm_model,
+                settings.llm_timeout_seconds,
+            ),
+            local_provider,
+        )
+    graph_result = await turn_workflow.ainvoke(
+        {
+            "message": text,
+            "reason_code": state.reason_code,
+            "conversation_phase": state.state,
+            "prior_language": conversation.language,
+            "today": today_in_tms_timezone,
+            "now_local": now_in_tms_timezone,
+            "context": context,
+            "controls": controls,
+            "provider": provider,
+            "adapter": adapter,
+            "api_key": api_key,
+        }
     )
+    turn = graph_result["turn"]
     if turn.language:
         conversation.language = turn.language
-    serviceability = None
-    if turn.pincode:
-        serviceability = await adapter.is_pincode_serviceable(api_key, turn.pincode)
-    decision = process_turn(
-        context,
-        turn,
-        today_in_tms_timezone=today_in_tms_timezone,
-        pincode_serviceable=serviceability,
-        controls=controls,
-    )
+    serviceability = graph_result.get("pincode_serviceable")
+    decision = graph_result["decision"]
     fields.update(
         {
             "collected": context.collected,
             "pending_action": context.pending_action.value if context.pending_action else None,
             "pending_outcome": context.pending_outcome,
             "reminder_count": context.reminder_count,
+            "redirect_count": context.redirect_count,
             "last_inbound_hash": incoming_hash,
             "last_inbound_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -242,7 +265,7 @@ async def handle_customer_message(
         if decision.escalate:
             conversation.owner_mode = OwnerMode.PAUSED
 
-    reply = response_text(conversation.language, reply_code)
+    reply = _confirmation_message(conversation.language, decision, fields) if reply_code == "confirm_proposed_outcome" else response_text(conversation.language, reply_code)
     store_message(
         session,
         conversation=conversation,
@@ -260,6 +283,22 @@ async def handle_customer_message(
         payload={"response_code": reply_code},
     )
     return reply
+
+
+def _confirmation_message(language: str | None, decision, fields: dict) -> str:
+    action = decision.action_to_execute or fields.get("pending_action")
+    details = decision.action_details or fields.get("pending_outcome") or {}
+    if action == ResolutionAction.REATTEMPT or action == ResolutionAction.REATTEMPT.value:
+        return response_text(language, "confirm_reattempt").format(
+            date=details.get("scheduled_date", ""), slot=details.get("slot", "")
+        )
+    if action == ResolutionAction.ADDRESS_UPDATE or action == ResolutionAction.ADDRESS_UPDATE.value:
+        return response_text(language, "confirm_address").format(
+            address_line=details.get("address_line", ""),
+            landmark=details.get("landmark", ""),
+            pincode=details.get("pincode", ""),
+        )
+    return response_text(language, "confirm_prepaid" if action in {ResolutionAction.PREPAID, ResolutionAction.PREPAID.value} else "confirm_rto")
 
 
 async def _execute_mock_action(

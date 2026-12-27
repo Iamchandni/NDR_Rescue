@@ -13,7 +13,7 @@ from ndr_rescue.models import (
     OwnerMode,
 )
 from ndr_rescue.security import MessageCipher
-from ndr_rescue.services.conversation_service import store_message
+from ndr_rescue.services.conversation_service import initial_message, store_message
 from ndr_rescue.services.scheduler import schedule_first_reminder
 from ndr_rescue.services.timeline import append_timeline_event
 from ndr_rescue.tms.mock import MockTmsAdapter
@@ -95,7 +95,7 @@ async def ingest_all_pages(
                     ),
                 )
             )
-            initial = response_text(conversation.language, "initial")
+            initial = initial_message(conversation.language, record.reason_code)
             store_message(
                 session,
                 conversation=conversation,

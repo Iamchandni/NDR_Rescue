@@ -1,3 +1,54 @@
+ADDITIONAL_TEMPLATES = {
+    "en": {
+        "ask_address_line": "What is the house number and address line?",
+        "ask_landmark": "What nearby landmark should the courier use?",
+        "ask_pincode": "What is the six-digit delivery pincode?",
+        "confirm_rto_request": "Do you want me to return this shipment to sender? Please confirm.",
+        "no_promise": "I cannot offer a refund, discount, or free delivery. I can help with delivery options.",
+        "redirect_to_delivery": "I can help with this delivery. Would you like another attempt, an address correction, or prepaid payment?",
+        "confirm_reattempt": "Please confirm: delivery on {date} in the {slot} window.",
+        "confirm_address": "Please confirm this address: {address_line}, near {landmark}, pincode {pincode}.",
+        "confirm_prepaid": "Please confirm that you want to switch this shipment to prepaid.",
+        "confirm_rto": "Please confirm that you want this shipment returned to sender.",
+    },
+    "hinglish": {
+        "ask_address_line": "House number aur address line batayein.",
+        "ask_landmark": "Courier ke liye paas ka landmark kya hai?",
+        "ask_pincode": "Six-digit delivery pincode batayein.",
+        "confirm_rto_request": "Kya aap ye shipment sender ko return karna chahte hain? Confirm karein.",
+        "no_promise": "Main refund, discount ya free delivery offer nahi kar sakta. Delivery options mein help kar sakta hoon.",
+        "redirect_to_delivery": "Main delivery mein help kar sakta hoon. Re-attempt, address correction ya prepaid payment chahiye?",
+        "confirm_reattempt": "Confirm karein: {date} ko {slot} delivery window.",
+        "confirm_address": "Address confirm karein: {address_line}, {landmark} ke paas, pincode {pincode}.",
+        "confirm_prepaid": "Confirm karein ki aap is shipment ko prepaid karna chahte hain.",
+        "confirm_rto": "Confirm karein ki aap shipment sender ko return karna chahte hain.",
+    },
+    "hi": {
+        "ask_address_line": "मकान नंबर और पता बताइए।",
+        "ask_landmark": "कूरियर के लिए पास की पहचान क्या है?",
+        "ask_pincode": "छह अंकों का डिलीवरी पिनकोड बताइए।",
+        "confirm_rto_request": "क्या आप यह शिपमेंट वापस भेजना चाहते हैं? कृपया पुष्टि करें।",
+        "no_promise": "मैं रिफंड, छूट या मुफ्त डिलीवरी का वादा नहीं कर सकता। मैं डिलीवरी विकल्पों में मदद कर सकता हूँ।",
+        "redirect_to_delivery": "मैं डिलीवरी में मदद कर सकता हूँ। दोबारा प्रयास, पता सुधार या प्रीपेड भुगतान में से क्या चाहिए?",
+        "confirm_reattempt": "पुष्टि करें: {date} को {slot} समय में डिलीवरी।",
+        "confirm_address": "पता पुष्टि करें: {address_line}, {landmark} के पास, पिनकोड {pincode}।",
+        "confirm_prepaid": "पुष्टि करें कि आप इस शिपमेंट को प्रीपेड करना चाहते हैं।",
+        "confirm_rto": "पुष्टि करें कि आप यह शिपमेंट वापस भेजना चाहते हैं।",
+    },
+    "ta": {
+        "ask_address_line": "வீட்டு எண் மற்றும் முகவரியைச் சொல்லுங்கள்.",
+        "ask_landmark": "கூரியருக்கு அருகிலுள்ள அடையாளம் என்ன?",
+        "ask_pincode": "ஆறு இலக்க டெலிவரி அஞ்சல் குறியீட்டைச் சொல்லுங்கள்.",
+        "confirm_rto_request": "இந்தப் பார்சலைத் திருப்பி அனுப்ப வேண்டுமா? உறுதிப்படுத்தவும்.",
+        "no_promise": "பணம் திருப்புதல், தள்ளுபடி அல்லது இலவச டெலிவடி வழங்க முடியாது. டெலிவரி விருப்பங்களில் உதவுகிறேன்.",
+        "redirect_to_delivery": "டெலிவரிக்கு உதவுகிறேன். மீண்டும் முயற்சி, முகவரி திருத்தம் அல்லது முன்பணம் வேண்டுமா?",
+        "confirm_reattempt": "உறுதிப்படுத்தவும்: {date} அன்று {slot} நேரத்தில் டெலிவரி.",
+        "confirm_address": "முகவரியை உறுதிப்படுத்தவும்: {address_line}, {landmark} அருகில், அஞ்சல் குறியீடு {pincode}.",
+        "confirm_prepaid": "இந்தப் பார்சலுக்கு முன்பணம் செலுத்த விரும்புகிறீர்களா என்பதை உறுதிப்படுத்தவும்.",
+        "confirm_rto": "இந்தப் பார்சலைத் திருப்பி அனுப்ப விரும்புகிறீர்களா என்பதை உறுதிப்படுத்தவும்.",
+    },
+}
+
 TEMPLATES = {
     "en": {
         "initial": "We could not complete delivery of your shipment. What would help us try again?",
@@ -92,4 +143,9 @@ TEMPLATES = {
 
 def response_text(language: str | None, response_code: str) -> str:
     language_key = language if language in TEMPLATES else "en"
-    return TEMPLATES[language_key].get(response_code, TEMPLATES[language_key]["continue_reason_discovery"])
+    return TEMPLATES[language_key].get(
+        response_code,
+        ADDITIONAL_TEMPLATES.get(language_key, {}).get(
+            response_code, TEMPLATES[language_key]["continue_reason_discovery"]
+        ),
+    )

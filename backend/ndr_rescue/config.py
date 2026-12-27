@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,7 +10,10 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
-    evaluation_mode: bool = False
+    evaluation_mode: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("EVAL_HOOKS", "EVALUATION_MODE", "evaluation_mode"),
+    )
     database_url: str = "sqlite:///./data/ndr_rescue.db"
     redis_url: str = ""
     api_host: str = "0.0.0.0"
@@ -25,6 +28,10 @@ class Settings(BaseSettings):
     poll_interval_seconds: int = Field(default=60, ge=10, le=3600)
     reminder_delay_minutes: int | None = Field(default=None, ge=1, le=10080)
     mock_tms_timezone: str = "Asia/Kolkata"
+    llm_base_url: str = ""
+    llm_api_key: SecretStr = SecretStr("")
+    llm_model: str = ""
+    llm_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
 
 
 @lru_cache
