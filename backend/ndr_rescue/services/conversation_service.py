@@ -26,6 +26,7 @@ from ndr_rescue.models import (
     ConversationState,
     ConversationStatus,
     CustomerOptOut,
+    NdrEvent,
     OperationState,
     OwnerMode,
     ScheduledJob,
@@ -33,6 +34,7 @@ from ndr_rescue.models import (
     TmsOperation,
 )
 from ndr_rescue.security import MessageCipher
+from ndr_rescue.tms.ledger import operation_keys
 from ndr_rescue.services.outbox import cancel_pending_outbound
 from ndr_rescue.services.scheduler import cancel_pending_jobs
 from ndr_rescue.services.timeline import append_timeline_event
@@ -269,13 +271,12 @@ async def _execute_mock_action(
     adapter: MockTmsAdapter,
     api_key: str,
 ) -> bool:
-    fingerprint = hashlib.sha256(
-        json.dumps(details, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    logical_key = f"{conversation.id}:{action.value}:{fingerprint}"
-    idempotency_key = hashlib.sha256(
-        f"{conversation.tenant_id}:{logical_key}".encode("utf-8")
-    ).hexdigest()
+    ndr = session.get(NdrEvent, conversation.ndr_event_id)
+    if ndr is None:
+        return False
+    logical_key, idempotency_key, fingerprint = operation_keys(
+        conversation.tenant_id, conversation.awb, ndr.source_event_id, action.value, details
+    )
     existing = session.scalar(
         select(TmsOperation).where(
             TmsOperation.tenant_id == conversation.tenant_id,
@@ -293,6 +294,17 @@ async def _execute_mock_action(
                 return True
             existing.state = OperationState.NEEDS_HUMAN
             existing.error_code = "mock_reconciliation_inconclusive"
+        return False
+
+    # A changed payload is a new idempotency key, but remains the same logical
+    # operation for this NDR. Never allow it to book a second re-attempt.
+    prior_logical_operation = session.scalar(
+        select(TmsOperation).where(
+            TmsOperation.tenant_id == conversation.tenant_id,
+            TmsOperation.logical_operation_key == logical_key,
+        )
+    )
+    if prior_logical_operation is not None:
         return False
 
     operation = TmsOperation(

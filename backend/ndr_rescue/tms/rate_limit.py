@@ -1,7 +1,9 @@
 import asyncio
+from collections import deque
 import hashlib
 import time
 import uuid
+from collections.abc import Callable
 from typing import Protocol
 
 
@@ -49,7 +51,7 @@ class RedisSlidingWindowLimiter:
         self.sleep = sleep
         self.now_ms = now_ms
 
-    async def acquire(self, credential_fingerprint: str) -> None:
+    async def acquire(self, credential_fingerprint: str, *, priority: str = "conversation") -> None:
         if not credential_fingerprint:
             raise ValueError("credential fingerprint is required")
         digest = hashlib.sha256(credential_fingerprint.encode("utf-8")).hexdigest()
@@ -68,3 +70,62 @@ class RedisSlidingWindowLimiter:
             if int(wait_ms) <= 0:
                 return
             await self.sleep(int(wait_ms) / 1000)
+
+
+class InMemorySlidingWindowLimiter:
+    """Single-service limiter with conversation work ahead of background polling."""
+
+    PRIORITY = {"conversation": 0, "poll": 10}
+
+    def __init__(
+        self,
+        *,
+        limit: int = 30,
+        window_seconds: int = 60,
+        sleep: Callable[[float], object] = asyncio.sleep,
+        now: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.sleep = sleep
+        self.now = now
+        self._lock = asyncio.Lock()
+        self._condition = asyncio.Condition(self._lock)
+        self._events: dict[str, deque[float]] = {}
+        self._waiters: dict[str, list[tuple[int, int, object]]] = {}
+        self._sequence = 0
+
+    async def acquire(self, credential_fingerprint: str, *, priority: str = "conversation") -> None:
+        if not credential_fingerprint:
+            raise ValueError("credential fingerprint is required")
+        if priority not in self.PRIORITY:
+            raise ValueError("priority must be conversation or poll")
+        key = hashlib.sha256(credential_fingerprint.encode("utf-8")).hexdigest()
+        async with self._condition:
+            self._sequence += 1
+            waiter = (self.PRIORITY[priority], self._sequence, object())
+            queue = self._waiters.setdefault(key, [])
+            queue.append(waiter)
+            queue.sort(key=lambda item: (item[0], item[1]))
+            try:
+                while True:
+                    current = self.now()
+                    events = self._events.setdefault(key, deque())
+                    while events and events[0] <= current - self.window_seconds:
+                        events.popleft()
+                    queue = self._waiters[key]
+                    if queue and queue[0] == waiter and len(events) < self.limit:
+                        queue.pop(0)
+                        events.append(current)
+                        self._condition.notify_all()
+                        return
+                    delay = max(0.001, events[0] + self.window_seconds - current) if events else 0.01
+                    try:
+                        await asyncio.wait_for(self._condition.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+            finally:
+                queue = self._waiters.get(key, [])
+                if waiter in queue:
+                    queue.remove(waiter)
+                    self._condition.notify_all()

@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ndr_rescue.tms.rate_limit import RedisSlidingWindowLimiter
+from ndr_rescue.tms.rate_limit import InMemorySlidingWindowLimiter, RedisSlidingWindowLimiter
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 TRANSIENT_STATUSES = {408, 429}
@@ -52,7 +52,7 @@ class TmsTransport:
     def __init__(
         self,
         client: httpx.AsyncClient,
-        limiter: RedisSlidingWindowLimiter,
+        limiter: RedisSlidingWindowLimiter | InMemorySlidingWindowLimiter,
         credential_fingerprint: str,
         *,
         max_attempts: int = 4,
@@ -78,6 +78,7 @@ class TmsTransport:
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, str | int] | None = None,
         json: object = None,
+        priority: str = "conversation",
     ) -> httpx.Response:
         verb = method.upper()
         parsed_path = urlsplit(path)
@@ -93,7 +94,7 @@ class TmsTransport:
         attempts = self.max_attempts if may_retry else 1
 
         for attempt in range(attempts):
-            await self.limiter.acquire(self.credential_fingerprint)
+            await self.limiter.acquire(self.credential_fingerprint, priority=priority)
             try:
                 response = await self.client.request(
                     verb, path, headers=request_headers, params=params, json=json

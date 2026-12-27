@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from datetime import date
 import re
 import json
@@ -34,8 +35,12 @@ from ndr_rescue.domain.conversation import (
     validate_address,
     validate_reattempt,
 )
-from ndr_rescue.tms.ledger import ALLOWED_TRANSITIONS
-from ndr_rescue.tms.rate_limit import RedisSlidingWindowLimiter, SLIDING_WINDOW_SCRIPT
+from ndr_rescue.tms.ledger import ALLOWED_TRANSITIONS, operation_keys
+from ndr_rescue.tms.rate_limit import (
+    InMemorySlidingWindowLimiter,
+    RedisSlidingWindowLimiter,
+    SLIDING_WINDOW_SCRIPT,
+)
 from ndr_rescue.tms.transport import TmsTransport, TmsUncertainWriteError, retry_after_seconds
 
 
@@ -97,11 +102,20 @@ def test_operation_ledger_has_idempotency_and_logical_deduplication_constraints(
     assert "uq_tms_tenant_logical_operation" in constraints
 
 
+def test_operation_key_uses_canonical_payload_and_stable_logical_ndr_action() -> None:
+    first = operation_keys("tenant", "awb", "ndr", "reattempt", {"slot": "morning", "day": 1})
+    reordered = operation_keys("tenant", "awb", "ndr", "reattempt", {"day": 1, "slot": "morning"})
+    changed = operation_keys("tenant", "awb", "ndr", "reattempt", {"day": 2, "slot": "morning"})
+    assert first == reordered
+    assert first[0] == changed[0] == "ndr:reattempt"
+    assert first[1] != changed[1]
+
+
 class _AllowLimiter:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def acquire(self, _: str) -> None:
+    async def acquire(self, _: str, *, priority: str = "conversation") -> None:
         self.calls += 1
 
 
@@ -222,6 +236,19 @@ def test_redis_limiter_uses_hashed_credential_and_waits_for_window() -> None:
         assert redis.calls[0][0] == SLIDING_WINDOW_SCRIPT
         assert "private-api-key" not in str(redis.calls)
         assert redis.calls[0][2].startswith("ndr:tms:rate:")
+
+    asyncio.run(run())
+
+
+def test_single_service_limiter_partitions_credentials_without_storing_keys() -> None:
+    async def run() -> None:
+        limiter = InMemorySlidingWindowLimiter(limit=2)
+        await limiter.acquire("private-key-a")
+        await limiter.acquire("private-key-b", priority="poll")
+        assert set(limiter._events) == {
+            hashlib.sha256(value.encode()).hexdigest()
+            for value in ("private-key-a", "private-key-b")
+        }
 
     asyncio.run(run())
 

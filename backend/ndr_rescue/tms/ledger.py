@@ -1,3 +1,5 @@
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -5,6 +7,18 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ndr_rescue.models import OperationState, TmsOperation
+
+
+def operation_keys(
+    tenant_id: str, awb: str, ndr_id: str, action: str, payload: dict
+) -> tuple[str, str, str]:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    logical_key = f"{ndr_id}:{action}"
+    idempotency_key = hashlib.sha256(
+        "\x1f".join((tenant_id, awb, ndr_id, action, canonical)).encode("utf-8")
+    ).hexdigest()
+    return logical_key, idempotency_key, fingerprint
 
 ALLOWED_TRANSITIONS = {
     OperationState.PENDING: {OperationState.CLAIMED, OperationState.CANCELED},
@@ -106,3 +120,5 @@ def mark_expired_claims_uncertain(session: Session, *, now: datetime | None = No
         )
     )
     return int(result.rowcount or 0)
+import hashlib
+import json
