@@ -35,9 +35,6 @@ def stop_worker(*_: object) -> None:
 
 async def _poll_ndrs() -> None:
     settings = get_settings()
-    if settings.tms_mode != "mock":
-        logger.warning("worker_poll_disabled_without_verified_live_adapter")
-        return
     try:
         adapter = get_tms_adapter()
     except (RuntimeError, OSError, ValueError) as exc:
@@ -46,13 +43,13 @@ async def _poll_ndrs() -> None:
     with new_session() as session:
         tenant_ids = list(
             session.scalars(
-                select(TmsCredential.tenant_id).where(TmsCredential.mode == "mock")
+                select(TmsCredential.tenant_id).where(TmsCredential.mode == settings.tms_mode)
             ).all()
         )
     for tenant_id in tenant_ids:
         with new_session() as session:
             try:
-                api_key = load_api_key(session, tenant_id)
+                api_key = load_api_key(session, tenant_id, settings.tms_mode)
                 session.commit()
                 with session.begin():
                     inserted = await ingest_all_pages(
@@ -91,6 +88,8 @@ async def _queue_one_reminder() -> None:
 
 
 async def _dispatch_one_message() -> bool:
+    if get_settings().channel_mode != "mock":
+        return False
     with new_session() as session:
         try:
             with session.begin():

@@ -16,6 +16,7 @@ from ndr_rescue.models import (
     ConversationMessage,
     ConversationState,
     ConversationStatus,
+    CustomerOptOut,
     NdrEvent,
     OwnerMode,
 )
@@ -23,9 +24,8 @@ from ndr_rescue.security import MessageCipher
 from ndr_rescue.services.conversation_service import handle_customer_message, initial_message, store_message
 from ndr_rescue.services.scheduler import schedule_first_reminder
 from ndr_rescue.services.timeline import append_timeline_event
-from ndr_rescue.tms.credentials import load_api_key, store_mock_credential
+from ndr_rescue.tms.credentials import load_api_key, store_tms_credential
 from ndr_rescue.tms.factory import get_tms_adapter
-from ndr_rescue.tms.mock import MockTmsAdapter
 
 router = APIRouter(prefix="/api/eval", tags=["evaluation"])
 Db = Annotated[Session, Depends(get_db)]
@@ -51,18 +51,16 @@ def _cipher() -> MessageCipher:
         raise HTTPException(status_code=503, detail="Evaluation message encryption is not configured") from exc
 
 
-def _require_mock() -> MockTmsAdapter:
-    if get_settings().tms_mode != "mock":
-        raise HTTPException(status_code=503, detail="Evaluation currently requires the local mock TMS")
+def _require_tms():
     try:
         return get_tms_adapter()
     except (RuntimeError, OSError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail="Configure the local NDR seed file first") from exc
+        raise HTTPException(status_code=503, detail="TMS adapter is not configured") from exc
 
 
 @router.post("/conversations")
 async def start_conversation(request: StartConversationRequest, session: Db) -> dict:
-    adapter = _require_mock()
+    adapter = _require_tms()
     api_key = request.tms_api_key.get_secret_value()
     tenant_id = adapter.tenant_for_api_key(api_key)
     ndr = await adapter.get_ndr_by_awb(api_key, request.awb)
@@ -70,6 +68,15 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
         raise HTTPException(status_code=404, detail="Shipment NDR not found in local mock TMS")
     cipher = _cipher()
     with session.begin():
+        suppressed = session.scalar(
+            select(CustomerOptOut.id).where(
+                CustomerOptOut.tenant_id == tenant_id,
+                CustomerOptOut.identity_hash == ndr.customer_identity_hash,
+                CustomerOptOut.scope == "all_automated",
+            )
+        )
+        if suppressed is not None:
+            raise HTTPException(status_code=410, detail="Customer has opted out")
         event = session.scalar(
             select(NdrEvent).where(
                 NdrEvent.tenant_id == tenant_id,
@@ -139,6 +146,8 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
                 actor="system",
                 payload={"reason": ndr.reason_code},
             )
+        elif conversation.status == ConversationStatus.OPTED_OUT:
+            raise HTTPException(status_code=410, detail="Customer has opted out")
         else:
             latest = session.scalar(
                 select(ConversationMessage)
@@ -158,7 +167,7 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
                 else initial_message(conversation.language, ndr.reason_code)
             )
         try:
-            store_mock_credential(session, tenant_id, api_key)
+            store_tms_credential(session, tenant_id, api_key, get_settings().tms_mode)
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=503, detail="TMS key encryption is not configured") from exc
     return {"conversation_id": str(conversation.id), "messages": [{"text": text}]}
@@ -168,7 +177,7 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
 async def deliver_customer_message(
     conversation_id: UUID, request: CustomerMessageRequest, session: Db
 ) -> dict:
-    adapter = _require_mock()
+    adapter = _require_tms()
     settings = get_settings()
     try:
         timezone = ZoneInfo(settings.mock_tms_timezone)
@@ -181,7 +190,7 @@ async def deliver_customer_message(
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
         try:
-            api_key = load_api_key(session, conversation.tenant_id)
+            api_key = load_api_key(session, conversation.tenant_id, settings.tms_mode)
         except (LookupError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=503, detail="Evaluation TMS credential unavailable") from exc
         if adapter.tenant_for_api_key(api_key) != conversation.tenant_id:

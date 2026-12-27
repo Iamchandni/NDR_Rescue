@@ -9,19 +9,22 @@ from ndr_rescue.models import (
     Conversation,
     ConversationState,
     ConversationStatus,
+    CustomerOptOut,
     NdrEvent,
     OwnerMode,
+    TmsPollCursor,
 )
 from ndr_rescue.security import MessageCipher
 from ndr_rescue.services.conversation_service import initial_message, store_message
 from ndr_rescue.services.timeline import append_timeline_event
-from ndr_rescue.tms.mock import MockTmsAdapter
+from ndr_rescue.tms.ports import TmsPort
+from ndr_rescue.tms.transport import TmsHttpError, TmsTransportError, TmsUncertainWriteError
 
 
 async def ingest_all_pages(
     session: Session,
     *,
-    adapter: MockTmsAdapter,
+    adapter: TmsPort,
     api_key: str,
     tenant_id: str,
     now: datetime | None = None,
@@ -31,10 +34,22 @@ async def ingest_all_pages(
     settings = get_settings()
     cipher = MessageCipher(settings.message_encryption_key.get_secret_value())
     inserted = 0
-    page = 1
+    cursor = session.scalar(
+        select(TmsPollCursor).where(TmsPollCursor.tenant_id == tenant_id).with_for_update()
+    )
+    if cursor is None:
+        cursor = TmsPollCursor(tenant_id=tenant_id, next_page=1)
+        session.add(cursor)
+        session.flush()
+    page = cursor.next_page
     while True:
-        records = await adapter.list_ndrs(api_key, page)
+        try:
+            records = await adapter.list_ndrs(api_key, page)
+        except (TmsHttpError, TmsTransportError, TmsUncertainWriteError):
+            # Commit already ingested pages and resume this page next poll cycle.
+            break
         if not records:
+            cursor.next_page = 1
             break
         for record in records:
             event = session.scalar(
@@ -66,6 +81,15 @@ async def ingest_all_pages(
                     payload={"reason": record.reason_code},
                 )
                 inserted += 1
+            suppressed = session.scalar(
+                select(CustomerOptOut.id).where(
+                    CustomerOptOut.tenant_id == tenant_id,
+                    CustomerOptOut.identity_hash == record.customer_identity_hash,
+                    CustomerOptOut.scope == "all_automated",
+                )
+            )
+            if suppressed is not None:
+                continue
             conversation = session.scalar(
                 select(Conversation).where(Conversation.ndr_event_id == event.id)
             )
@@ -113,4 +137,7 @@ async def ingest_all_pages(
                 payload={},
             )
         page += 1
+        cursor.next_page = page if len(records) == 50 else 1
+        if len(records) < 50:
+            break
     return inserted

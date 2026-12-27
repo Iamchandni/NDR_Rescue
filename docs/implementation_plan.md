@@ -2,23 +2,23 @@
 
 ## Implementation status
 
-Application work through the local pilot is implemented against SQLite and mock TMS/channel adapters. This is not a deployed Dellivery pilot: Phase 0's TMS contract gate is open, and live TMS and customer channel integrations are disabled. Docker runtime and browser build acceptance remain open.
+Application work through the local pilot is implemented against SQLite and the verified Dellivery TMS sandbox API. The local `.env` selects live TMS mode; customer channel delivery stays disabled because no provider credentials/account are configured. Docker runtime and browser build acceptance remain open.
 
 | Phase | Local implementation | Live or runtime status |
 |---|---|---|
-| 0. Contract and artifact review | Source pack reviewed; assumptions and gaps documented | Dellivery API contract and operational policy sign-off pending |
+| 0. Contract and artifact review | Source pack reviewed; sandbox contract probed with the tenant key | Synthetic sandbox read/write checks completed |
 | 1. Foundation | API, SQLite schema, auth, encryption, worker, static console serving | Compose runtime not run; Docker daemon unavailable |
-| 2. TMS and ingestion | Safe generic transport, rate limiter, operation ledger, mock adapter, polling, outbox | Live adapter blocked on verified paths, payloads, auth, and reconciliation contract |
-| 3. Conversations and safety | Deterministic policy, local extraction, masking, templates, STOP, takeover | Live LLM and TMS actions disabled; masking recall not established over the full corpus |
+| 2. TMS and ingestion | Verified live adapter, per-key limiter/client, operation ledger, persisted poll cursor, mock adapter | Synthetic write/readback checks pass; live customer ingest is not running unattended |
+| 3. Conversations and safety | Deterministic policy, local extraction, masking, templates, STOP, takeover | Live TMS actions enabled; customer channel disabled; masking recall not established over the full corpus |
 | 4. Console and evaluation | Operations API/UI, evaluation hooks, fixed-clock replay and structured scorer | 300-case replay ran: 67.7% action accuracy; 0 safety and duplicate-write failures; address field accuracy remains low |
-| 5. Verification and pilot readiness | Tests, Docker single-service packaging, runbook and gap documentation | Docker build/runtime, browser build, live TMS and live channel remain unverified |
+| 5. Verification and pilot readiness | Tests, Docker single-service packaging, runbook and gap documentation | Docker build/runtime and browser build remain unverified; no deployment target supplied |
 
-## Phase 0: contract and artifact review (source review complete; TMS contract pending)
+## Phase 0: contract and artifact review (source review and sandbox contract verified)
 
 - Source pack inspected: client brief, kickoff transcript, README, 2,000 NDR records, and all 300 gold cases.
-- Obtain accessible TMS API documentation/sandbox and verify every read/write, auth, pagination, idempotency, reconciliation, serviceability, scheduling, and opt-out contract.
+- Verify sandbox auth, NDR pagination and lookup, shipment reads, serviceability, write payloads, and write readback using synthetic records.
 - Review `discovery.md`, `architecture.md`, and this plan; resolve assumptions and sign off on metrics and policy.
-- **Gate:** do not implement real TMS actions until contracts are evidenced.
+- **Gate:** use synthetic sandbox NDRs for contract testing; do not test writes on customer-owned shipments.
 
 ## Phase 1: foundation
 
@@ -63,7 +63,7 @@ Application work through the local pilot is implemented against SQLite and mock 
 - STOP and confirmation are checked locally; STOP persists suppression and cancels queued reminders/outbound messages. Sender ownership is checked under conversation locks.
 - Added a strict extraction schema, local rule provider for mock mode, Hindi/Hinglish/Tamil/English templates, and PII masking/local address extraction. No third-party model is enabled; corpus-wide PII recall is not proven.
 - Conversation state, message bodies, and outcome details are encrypted at rest. Mock TMS actions are verified before the evaluation response claims completion.
-- Live model/provider, exact live TMS writes, and complete PII recall validation remain pending.
+- Live sandbox writes were exercised on synthetic records and verified with shipment reads. Live customer messaging and complete PII recall validation remain pending.
 
 ## Phase 4: operations console and evaluation
 
@@ -103,4 +103,4 @@ Application work through the local pilot is implemented against SQLite and mock 
 
 ## Known blockers at plan creation
 
-The supplied TMS host/API docs could not be accessed by available web/network tools. The pack README confirms 50 NDR records per page, a possibly lossy webhook, a 30-requests/minute/key limit, and support for the `Idempotency-Key` header, but does not establish actual endpoint response bodies or safe lost-response reconciliation. Live TMS reads/writes, serviceability, scheduling, payment, RTO, opt-out, and WhatsApp delivery remain blocked; local behavior uses mocks. Docker daemon and frontend dependency cache are unavailable, so container startup and browser build verification are open. No deploy target or GitHub publishing credentials were supplied.
+The sandbox contract was probed with the configured key. NDR pages are wrapped in `data/page/per_page/total/next_page`; shipment state includes status, payment mode, next attempt, address, opt-out, and timeline. Synthetic write/readback checks verified re-attempt, address, prepaid (including its payment link), RTO, and opt-out. The live adapter is implemented and local mode selects live. Customer delivery still needs a WhatsApp/channel provider and account credentials. Docker daemon and frontend dependency cache are unavailable, so container startup and browser build verification are open. No deploy target or GitHub publishing credentials were supplied.

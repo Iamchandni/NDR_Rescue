@@ -9,6 +9,8 @@
       MESSAGE_ENCRYPTION_KEY: ${MESSAGE_ENCRYPTION_KEY:?Set a 32-byte URL-safe base64 key before starting}
       CUSTOMER_IDENTITY_HMAC_KEY: ${CUSTOMER_IDENTITY_HMAC_KEY:?Set an identity HMAC key before starting}
       TMS_MODE: ${TMS_MODE:-mock}
+      TMS_BASE_URL: ${TMS_BASE_URL:-https://d2fx6o52qv8n2b.cloudfront.net}
+      DELLIVERY_TMS_KEY: ${DELLIVERY_TMS_KEY:-}
       TMS_SEED_FILE: /app/data/ndr_events.jsonl
       EVAL_HOOKS: ${EVAL_HOOKS:-0}
       MOCK_TMS_TIMEZONE: ${MOCK_TMS_TIMEZONE:-Asia/Kolkata}
@@ -19,6 +21,7 @@
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_COST_PER_REQUEST_INR: ${LLM_COST_PER_REQUEST_INR:-0.05}
       CHANNEL_COST_PER_MESSAGE_INR: ${CHANNEL_COST_PER_MESSAGE_INR:-0.20}
+      CHANNEL_MODE: ${CHANNEL_MODE:-disabled}
     volumes:
       - "${NDR_SEED_DIR:-./data}:/app/data:ro"
       - runtime_data:/app/runtime

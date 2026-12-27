@@ -33,6 +33,14 @@ class TmsPort(Protocol):
 
     async def confirm_rto(self, api_key: str, awb: str, idempotency_key: str) -> dict: ...
 
-    async def opt_out(self, api_key: str, identity_hash: str, idempotency_key: str) -> dict: ...
+    async def opt_out(self, api_key: str, awb: str, idempotency_key: str) -> dict: ...
 
-    async def reconcile(self, api_key: str, idempotency_key: str) -> dict | None: ...
+    async def reconcile(
+        self,
+        api_key: str,
+        idempotency_key: str,
+        *,
+        awb: str | None = None,
+        action: str | None = None,
+        details: dict | None = None,
+    ) -> dict | None: ...

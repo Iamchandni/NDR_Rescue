@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from ndr_rescue.config import get_settings
 from ndr_rescue.db import get_engine
+from ndr_rescue.db import new_session
 from ndr_rescue.db import Base
 from ndr_rescue import models  # noqa: F401
 from ndr_rescue.api.ops import router as operations_router
@@ -39,6 +40,21 @@ async def lifespan(_: FastAPI):
                 "BEFORE DELETE ON shipment_timeline_events BEGIN "
                 "SELECT RAISE(ABORT, 'shipment_timeline_events is append-only'); END"
             )
+    settings = get_settings()
+    if settings.tms_mode == "live" and settings.tms_api_key.get_secret_value():
+        from ndr_rescue.tms.credentials import store_tms_credential
+        from ndr_rescue.tms.factory import get_tms_adapter
+
+        adapter = get_tms_adapter()
+        tenant_id = adapter.tenant_for_api_key(settings.tms_api_key.get_secret_value())
+        with new_session() as session:
+            with session.begin():
+                store_tms_credential(
+                    session,
+                    tenant_id,
+                    settings.tms_api_key.get_secret_value(),
+                    "live",
+                )
     from ndr_rescue.worker import run_forever
 
     worker_stop = threading.Event()
@@ -47,6 +63,12 @@ async def lifespan(_: FastAPI):
     worker_stop.set()
     worker_task.cancel()
     await asyncio.gather(worker_task, return_exceptions=True)
+    from ndr_rescue.tms.factory import get_tms_adapter
+
+    if get_tms_adapter.cache_info().currsize:
+        adapter = get_tms_adapter()
+        if hasattr(adapter, "aclose"):
+            await adapter.aclose()
     if get_engine.cache_info().currsize:
         get_engine().dispose()
 
@@ -54,7 +76,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="Dellivery NDR Rescue API",
     version="0.1.0",
-    description="Pilot API foundation. TMS writes remain disabled pending contract verification.",
+    description="Dellivery NDR rescue pilot with live TMS sandbox integration and protected operations APIs.",
     lifespan=lifespan,
 )
 app.add_middleware(

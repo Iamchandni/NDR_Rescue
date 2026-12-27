@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     message_encryption_key: SecretStr = SecretStr("")
     customer_identity_hmac_key: SecretStr = SecretStr("")
     tms_mode: str = "mock"
+    tms_base_url: str = "https://d2fx6o52qv8n2b.cloudfront.net"
+    tms_api_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias=AliasChoices("DELLIVERY_TMS_KEY", "TMS_API_KEY")
+    )
+    channel_mode: str = "disabled"
     tms_seed_file: str = ""
     mock_serviceable_pincodes: str = ""
     poll_interval_seconds: int = Field(default=60, ge=10, le=3600)

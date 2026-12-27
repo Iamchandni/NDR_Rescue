@@ -674,6 +674,100 @@ def test_duplicate_customer_message_is_processed_once(monkeypatch) -> None:
     engine.dispose()
 
 
+def test_live_poll_cursor_resumes_after_rate_limit() -> None:
+    from sqlalchemy import func, select
+
+    from ndr_rescue.models import TmsPollCursor
+    from ndr_rescue.services.ingestion import ingest_all_pages
+    from ndr_rescue.tms.mock import MockNdr
+    from ndr_rescue.tms.transport import TmsTransportError
+
+    records = {
+        f"cursor-awb-{index}": MockNdr(
+            ndr_id=f"cursor-ndr-{index}",
+            awb=f"cursor-awb-{index}",
+            brand="test",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            city="Pune",
+            attempted_at="2026-12-01T00:00:00+00:00",
+            customer_identity_hash=f"identity-{index}",
+        )
+        for index in range(50)
+    }
+
+    class RateLimitedMock(MockTmsAdapter):
+        async def list_ndrs(self, api_key: str, page: int):
+            if page == 1:
+                return list(records.values())
+            raise TmsTransportError("synthetic rate limit")
+
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        with session.begin():
+            inserted = asyncio.run(
+                ingest_all_pages(
+                    session,
+                    adapter=RateLimitedMock(events={}),
+                    api_key="cursor-test-key",
+                    tenant_id="cursor-test-tenant",
+                )
+            )
+        assert inserted == 50
+        cursor = session.scalar(
+            select(TmsPollCursor).where(TmsPollCursor.tenant_id == "cursor-test-tenant")
+        )
+        assert cursor is not None and cursor.next_page == 2
+        assert session.scalar(select(func.count()).select_from(NdrEvent)) == 50
+    engine.dispose()
+
+
+def test_poll_suppresses_new_shipments_for_opted_out_identity() -> None:
+    from sqlalchemy import func, select
+
+    from ndr_rescue.models import CustomerOptOut
+    from ndr_rescue.services.ingestion import ingest_all_pages
+    from ndr_rescue.tms.mock import MockNdr
+
+    record = MockNdr(
+        ndr_id="suppressed-ndr",
+        awb="suppressed-awb",
+        brand="test",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        city="Pune",
+        attempted_at="2026-12-01T00:00:00+00:00",
+        customer_identity_hash="tenant-scoped-suppressed-hash",
+    )
+
+    class OneRecordAdapter:
+        async def list_ndrs(self, api_key: str, page: int):
+            return [record] if page == 1 else []
+
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(
+            CustomerOptOut(
+                tenant_id="suppression-tenant",
+                identity_hash=record.customer_identity_hash,
+                scope="all_automated",
+            )
+        )
+        session.commit()
+        with session.begin():
+            asyncio.run(
+                ingest_all_pages(
+                    session,
+                    adapter=OneRecordAdapter(),
+                    api_key="suppression-test-key",
+                    tenant_id="suppression-tenant",
+                )
+            )
+        assert session.scalar(select(func.count()).select_from(Conversation)) == 0
+        assert session.scalar(select(func.count()).select_from(ConversationMessage)) == 0
+    engine.dispose()
+
+
 def test_mock_tms_scopes_identity_and_deduplicates_writes(tmp_path) -> None:
     async def run() -> None:
         seed = tmp_path / "ndr.jsonl"

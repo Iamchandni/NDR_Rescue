@@ -38,7 +38,8 @@ from ndr_rescue.tms.ledger import operation_keys
 from ndr_rescue.services.outbox import cancel_pending_outbound, cancel_queued_reminder
 from ndr_rescue.services.scheduler import cancel_pending_jobs
 from ndr_rescue.services.timeline import append_timeline_event
-from ndr_rescue.tms.mock import MockTmsAdapter
+from ndr_rescue.tms.ports import TmsPort
+from ndr_rescue.tms.transport import TmsHttpError, TmsTransportError, TmsUncertainWriteError
 
 
 def _cipher() -> MessageCipher:
@@ -90,11 +91,13 @@ async def handle_customer_message(
     *,
     conversation: Conversation,
     text: str,
-    adapter: MockTmsAdapter,
+    adapter: TmsPort,
     api_key: str,
     today_in_tms_timezone,
     now_in_tms_timezone=None,
 ) -> str | None:
+    if conversation.status == ConversationStatus.OPTED_OUT or conversation.owner_mode == OwnerMode.CLOSED:
+        return None
     state = session.scalar(
         select(ConversationState)
         .where(ConversationState.conversation_id == conversation.id)
@@ -238,7 +241,7 @@ async def handle_customer_message(
 
     reply_code = decision.response_code
     if decision.action_to_execute:
-        verified = await _execute_mock_action(
+        verified = await _execute_tms_action(
             session,
             conversation=conversation,
             action=decision.action_to_execute,
@@ -269,7 +272,18 @@ async def handle_customer_message(
         if decision.escalate:
             conversation.owner_mode = OwnerMode.PAUSED
 
-    reply = _confirmation_message(conversation.language, decision, fields) if reply_code == "confirm_proposed_outcome" else response_text(conversation.language, reply_code)
+    if reply_code == "confirm_proposed_outcome":
+        reply = _confirmation_message(conversation.language, decision, fields)
+    elif (
+        reply_code == "confirmed_action_ready"
+        and decision.action_to_execute == ResolutionAction.PREPAID
+        and decision.action_details.get("payment_link")
+    ):
+        reply = response_text(conversation.language, "prepaid_link_sent").format(
+            link=decision.action_details["payment_link"]
+        )
+    else:
+        reply = response_text(conversation.language, reply_code)
     fields["last_response_code"] = reply_code
     _save_fields(session, state, conversation, fields)
     store_message(
@@ -307,13 +321,13 @@ def _confirmation_message(language: str | None, decision, fields: dict) -> str:
     return response_text(language, "confirm_prepaid" if action in {ResolutionAction.PREPAID, ResolutionAction.PREPAID.value} else "confirm_rto")
 
 
-async def _execute_mock_action(
+async def _execute_tms_action(
     session: Session,
     *,
     conversation: Conversation,
     action: ResolutionAction,
     details: dict,
-    adapter: MockTmsAdapter,
+    adapter: TmsPort,
     api_key: str,
 ) -> bool:
     ndr = session.get(NdrEvent, conversation.ndr_event_id)
@@ -328,78 +342,94 @@ async def _execute_mock_action(
             TmsOperation.idempotency_key == idempotency_key,
         )
     )
-    if existing:
+    if existing is not None:
+        operation = existing
         if existing.state == OperationState.VERIFIED:
-            return True
-        if existing.state in {OperationState.UNCERTAIN, OperationState.RECONCILING}:
+            result = {"verified": True}
+        elif existing.state in {OperationState.UNCERTAIN, OperationState.RECONCILING}:
             existing.state = OperationState.RECONCILING
-            result = await adapter.reconcile(api_key, idempotency_key)
-            if result and result.get("verified") is True:
-                existing.state = OperationState.VERIFIED
-                return True
-            existing.state = OperationState.NEEDS_HUMAN
-            existing.error_code = "mock_reconciliation_inconclusive"
-        return False
-
-    # A changed payload is a new idempotency key, but remains the same logical
-    # operation for this NDR. Never allow it to book a second re-attempt.
-    prior_logical_operation = session.scalar(
-        select(TmsOperation).where(
-            TmsOperation.tenant_id == conversation.tenant_id,
-            TmsOperation.logical_operation_key == logical_key,
-        )
-    )
-    if prior_logical_operation is not None:
-        return False
-
-    operation = TmsOperation(
-        tenant_id=conversation.tenant_id,
-        conversation_id=conversation.id,
-        awb=conversation.awb,
-        operation_type=action.value,
-        logical_operation_key=logical_key,
-        idempotency_key=idempotency_key,
-        request_fingerprint=fingerprint,
-        state=OperationState.CLAIMED,
-        attempt_count=1,
-    )
-    session.add(operation)
-    session.flush()
-
-    try:
-        if action == ResolutionAction.REATTEMPT:
-            from datetime import date
-
-            attempt_date = date.fromisoformat(str(details["scheduled_date"]))
-            result = await adapter.create_reattempt(
-                api_key,
-                conversation.awb,
-                attempt_date,
-                DeliverySlot(str(details["slot"])),
-                idempotency_key,
-            )
-        elif action == ResolutionAction.ADDRESS_UPDATE:
-            result = await adapter.update_address(
-                api_key,
-                conversation.awb,
-                {key: str(value) for key, value in details.items()},
-                idempotency_key,
-            )
-        elif action == ResolutionAction.PREPAID:
-            result = await adapter.start_prepaid(api_key, conversation.awb, idempotency_key)
+            try:
+                result = await adapter.reconcile(
+                    api_key,
+                    idempotency_key,
+                    awb=conversation.awb,
+                    action=action.value,
+                    details=details,
+                )
+            except (TmsHttpError, TmsTransportError, TmsUncertainWriteError):
+                result = None
+            if not result or result.get("verified") is not True:
+                existing.state = OperationState.NEEDS_HUMAN
+                existing.error_code = "tms_reconciliation_inconclusive"
+                return False
         else:
-            result = await adapter.confirm_rto(api_key, conversation.awb, idempotency_key)
-    except (KeyError, ValueError):
-        operation.state = OperationState.NEEDS_HUMAN
-        operation.error_code = "mock_action_failed"
-        return False
+            return False
+    else:
+        # A changed payload remains the same logical operation for this NDR.
+        prior_logical_operation = session.scalar(
+            select(TmsOperation).where(
+                TmsOperation.tenant_id == conversation.tenant_id,
+                TmsOperation.logical_operation_key == logical_key,
+            )
+        )
+        if prior_logical_operation is not None:
+            return False
+
+        operation = TmsOperation(
+            tenant_id=conversation.tenant_id,
+            conversation_id=conversation.id,
+            awb=conversation.awb,
+            operation_type=action.value,
+            logical_operation_key=logical_key,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint,
+            state=OperationState.CLAIMED,
+            attempt_count=1,
+        )
+        session.add(operation)
+        session.flush()
+
+        try:
+            if action == ResolutionAction.REATTEMPT:
+                from datetime import date
+
+                attempt_date = date.fromisoformat(str(details["scheduled_date"]))
+                result = await adapter.create_reattempt(
+                    api_key,
+                    conversation.awb,
+                    attempt_date,
+                    DeliverySlot(str(details["slot"])),
+                    idempotency_key,
+                )
+            elif action == ResolutionAction.ADDRESS_UPDATE:
+                result = await adapter.update_address(
+                    api_key,
+                    conversation.awb,
+                    {
+                        "line1": str(details.get("line1", details.get("address_line", ""))),
+                        "landmark": str(details.get("landmark", "")),
+                        "city": str(details.get("city", conversation.city)),
+                        "pincode": str(details.get("pincode", "")),
+                    },
+                    idempotency_key,
+                )
+            elif action == ResolutionAction.PREPAID:
+                result = await adapter.start_prepaid(api_key, conversation.awb, idempotency_key)
+            else:
+                result = await adapter.confirm_rto(api_key, conversation.awb, idempotency_key)
+        except (KeyError, ValueError, TmsHttpError, TmsTransportError, TmsUncertainWriteError):
+            operation.state = OperationState.NEEDS_HUMAN
+            operation.error_code = "tms_action_failed"
+            return False
     if result.get("verified") is not True:
         operation.state = OperationState.NEEDS_HUMAN
-        operation.error_code = "mock_verification_failed"
+        operation.error_code = "tms_verification_failed"
         return False
+    if action == ResolutionAction.PREPAID and result.get("payment_link"):
+        details["payment_link"] = str(result["payment_link"])
     operation.state = OperationState.VERIFIED
     operation.tms_reference = result.get("reference")
-    operation.response_metadata = {"verified": True, "adapter": "local_mock"}
+    operation.response_metadata = {"verified": True, "adapter": type(adapter).__name__}
     outcome = session.scalar(
         select(ShipmentOutcome).where(ShipmentOutcome.conversation_id == conversation.id)
     )
@@ -428,7 +458,7 @@ async def _execute_mock_action(
         tenant_id=conversation.tenant_id,
         awb=conversation.awb,
         event_type="tms_action_verified",
-        actor="tms_mock",
+        actor="tms",
         payload={"operation": action.value, "reference": result.get("reference")},
     )
     return True
@@ -438,7 +468,7 @@ async def _apply_opt_out(
     session: Session,
     *,
     conversation: Conversation,
-    adapter: MockTmsAdapter,
+    adapter: TmsPort,
     api_key: str,
 ) -> None:
     conversation.status = ConversationStatus.OPTED_OUT
@@ -463,9 +493,16 @@ async def _apply_opt_out(
                     conversation_id=conversation.id,
                 )
             )
-        idempotency_key = hashlib.sha256(
-            f"optout:{conversation.tenant_id}:{identity_hash}".encode()
-        ).hexdigest()
+        event = session.get(NdrEvent, conversation.ndr_event_id)
+        if event is None:
+            return
+        logical_key, idempotency_key, fingerprint = operation_keys(
+            conversation.tenant_id,
+            conversation.awb,
+            event.source_event_id,
+            "opt_out",
+            {},
+        )
         operation = session.scalar(
             select(TmsOperation).where(
                 TmsOperation.tenant_id == conversation.tenant_id,
@@ -478,22 +515,40 @@ async def _apply_opt_out(
                 conversation_id=conversation.id,
                 awb=conversation.awb,
                 operation_type="opt_out",
-                logical_operation_key=f"optout:{conversation.id}",
+                logical_operation_key=logical_key,
                 idempotency_key=idempotency_key,
-                request_fingerprint=hashlib.sha256(identity_hash.encode()).hexdigest(),
+                request_fingerprint=fingerprint,
                 state=OperationState.CLAIMED,
                 attempt_count=1,
             )
             session.add(operation)
             session.flush()
             try:
-                result = await adapter.opt_out(api_key, identity_hash, idempotency_key)
-            except (ValueError, RuntimeError):
+                result = await adapter.opt_out(api_key, conversation.awb, idempotency_key)
+            except (ValueError, TmsHttpError, TmsTransportError, TmsUncertainWriteError):
                 result = {"verified": False}
             if result.get("verified") is True:
                 operation.state = OperationState.VERIFIED
                 operation.tms_reference = result.get("reference")
-                operation.response_metadata = {"verified": True, "adapter": "local_mock"}
+                operation.response_metadata = {"verified": True, "adapter": type(adapter).__name__}
+            else:
+                operation.state = OperationState.NEEDS_HUMAN
+                operation.error_code = "opt_out_verification_failed"
+        elif operation.state in {OperationState.UNCERTAIN, OperationState.RECONCILING}:
+            operation.state = OperationState.RECONCILING
+            try:
+                result = await adapter.reconcile(
+                    api_key,
+                    idempotency_key,
+                    awb=conversation.awb,
+                    action="opt_out",
+                    details={},
+                )
+            except (TmsHttpError, TmsTransportError, TmsUncertainWriteError):
+                result = None
+            if result and result.get("verified") is True:
+                operation.state = OperationState.VERIFIED
+                operation.response_metadata = {"verified": True, "adapter": type(adapter).__name__}
             else:
                 operation.state = OperationState.NEEDS_HUMAN
                 operation.error_code = "opt_out_verification_failed"

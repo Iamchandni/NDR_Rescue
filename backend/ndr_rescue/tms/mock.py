@@ -127,12 +127,20 @@ class MockTmsAdapter:
     async def confirm_rto(self, api_key: str, awb: str, idempotency_key: str) -> dict:
         return await self._write(api_key, idempotency_key, "rto", awb, {})
 
-    async def opt_out(self, api_key: str, identity_hash: str, idempotency_key: str) -> dict:
+    async def opt_out(self, api_key: str, awb: str, idempotency_key: str) -> dict:
         tenant = self.tenant_for_api_key(api_key)
-        self._optouts.add((tenant, identity_hash))
-        return await self._write(api_key, idempotency_key, "opt_out", identity_hash, {})
+        self._optouts.add((tenant, awb))
+        return await self._write(api_key, idempotency_key, "opt_out", awb, {})
 
-    async def reconcile(self, api_key: str, idempotency_key: str) -> dict | None:
+    async def reconcile(
+        self,
+        api_key: str,
+        idempotency_key: str,
+        *,
+        awb: str | None = None,
+        action: str | None = None,
+        details: dict | None = None,
+    ) -> dict | None:
         tenant = self.tenant_for_api_key(api_key)
         return self._operations.get((tenant, idempotency_key))
 

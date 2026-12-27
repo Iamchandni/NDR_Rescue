@@ -86,6 +86,14 @@ class TmsCredential(Base, BaseRow):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class TmsPollCursor(Base, BaseRow):
+    __tablename__ = "tms_poll_cursors"
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_tms_poll_cursor_tenant"),)
+
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    next_page: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+
 class NdrEvent(Base, BaseRow):
     __tablename__ = "ndr_events"
     __table_args__ = (
