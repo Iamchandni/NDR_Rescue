@@ -1,0 +1,500 @@
+import hashlib
+import json
+from datetime import datetime, timezone
+from uuid import UUID, uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ndr_rescue.ai.local_provider import RuleBasedLocalProvider
+from ndr_rescue.ai.service import SafeLanguageUnderstanding
+from ndr_rescue.config import get_settings
+from ndr_rescue.domain.conversation import (
+    ConversationContext,
+    ConversationPhase,
+    DeliverySlot,
+    Intent,
+    NdrReason,
+    ResolutionAction,
+    detect_customer_controls,
+    process_turn,
+)
+from ndr_rescue.messaging.templates import response_text
+from ndr_rescue.models import (
+    Conversation,
+    ConversationMessage,
+    ConversationState,
+    ConversationStatus,
+    CustomerOptOut,
+    OperationState,
+    OwnerMode,
+    ScheduledJob,
+    ShipmentOutcome,
+    TmsOperation,
+)
+from ndr_rescue.security import MessageCipher
+from ndr_rescue.services.outbox import cancel_pending_outbound
+from ndr_rescue.services.scheduler import cancel_pending_jobs
+from ndr_rescue.services.timeline import append_timeline_event
+from ndr_rescue.tms.mock import MockTmsAdapter
+
+
+def _cipher() -> MessageCipher:
+    return MessageCipher(get_settings().message_encryption_key.get_secret_value())
+
+
+def store_message(
+    session: Session,
+    *,
+    conversation: Conversation,
+    sender: str,
+    direction: str,
+    text: str,
+    status: str,
+    idempotency_key: str | None = None,
+) -> ConversationMessage:
+    message_id = uuid4()
+    encrypted = _cipher().encrypt(
+        text,
+        associated_data=f"{conversation.tenant_id}:{conversation.id}:{message_id}".encode(),
+    )
+    message = ConversationMessage(
+        id=message_id,
+        conversation_id=conversation.id,
+        direction=direction,
+        sender=sender,
+        body_ciphertext=encrypted,
+        idempotency_key=idempotency_key,
+        status=status,
+        sent_at=datetime.now(timezone.utc) if status == "sent" else None,
+    )
+    session.add(message)
+    session.flush()
+    return message
+
+
+def initial_message(language: str | None) -> str:
+    return response_text(language, "initial")
+
+
+async def handle_customer_message(
+    session: Session,
+    *,
+    conversation: Conversation,
+    text: str,
+    adapter: MockTmsAdapter,
+    api_key: str,
+    today_in_tms_timezone,
+) -> str | None:
+    state = session.scalar(
+        select(ConversationState)
+        .where(ConversationState.conversation_id == conversation.id)
+        .with_for_update()
+    )
+    if state is None:
+        raise LookupError("Conversation state not found")
+    fields = _load_fields(state, conversation)
+    incoming_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    previous_at = fields.get("last_inbound_at")
+    is_recent_duplicate = False
+    if fields.get("last_inbound_hash") == incoming_hash and previous_at:
+        try:
+            previous_time = datetime.fromisoformat(previous_at)
+            is_recent_duplicate = (datetime.now(timezone.utc) - previous_time).total_seconds() < 30
+        except (TypeError, ValueError):
+            is_recent_duplicate = False
+    if is_recent_duplicate:
+        latest = session.scalar(
+            select(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation.id,
+                ConversationMessage.direction == "outbound",
+            )
+            .order_by(ConversationMessage.created_at.desc())
+            .limit(1)
+        )
+        if latest and latest.body_ciphertext:
+            return _cipher().decrypt(
+                latest.body_ciphertext,
+                associated_data=f"{conversation.tenant_id}:{conversation.id}:{latest.id}".encode(),
+            )
+
+    inbound = store_message(
+        session,
+        conversation=conversation,
+        sender="customer",
+        direction="inbound",
+        text=text,
+        status="received",
+    )
+    append_timeline_event(
+        session,
+        tenant_id=conversation.tenant_id,
+        awb=conversation.awb,
+        event_type="customer_message_received",
+        actor="customer",
+        payload={"message_id": str(inbound.id)},
+    )
+
+    controls = detect_customer_controls(text)
+    if controls.stop:
+        reply = await _apply_opt_out(
+            session,
+            conversation=conversation,
+            adapter=adapter,
+            api_key=api_key,
+        )
+        fields["last_inbound_hash"] = incoming_hash
+        fields["last_inbound_at"] = datetime.now(timezone.utc).isoformat()
+        _save_fields(session, state, conversation, fields)
+        store_message(
+            session,
+            conversation=conversation,
+            sender="ai",
+            direction="outbound",
+            text=reply,
+            status="sent",
+        )
+        return reply
+
+    if conversation.owner_mode != OwnerMode.AI or conversation.status in {
+        ConversationStatus.RESOLVED,
+        ConversationStatus.OPTED_OUT,
+        ConversationStatus.CLOSED_REFUSED,
+        ConversationStatus.CLOSED_NO_RESPONSE,
+    }:
+        return None
+
+    current_phase = ConversationPhase(state.state)
+    context = ConversationContext(
+        reason=NdrReason(state.reason_code),
+        phase=current_phase,
+        collected=fields.get("collected", {}),
+        pending_action=(
+            ResolutionAction(fields["pending_action"]) if fields.get("pending_action") else None
+        ),
+        pending_outcome=fields.get("pending_outcome"),
+        reminder_count=int(fields.get("reminder_count", 0)),
+    )
+    provider = SafeLanguageUnderstanding(RuleBasedLocalProvider())
+    turn = await provider.extract(
+        text,
+        reason_code=state.reason_code,
+        conversation_phase=state.state,
+        prior_language=conversation.language,
+    )
+    if turn.language:
+        conversation.language = turn.language
+    serviceability = None
+    if turn.pincode:
+        serviceability = await adapter.is_pincode_serviceable(api_key, turn.pincode)
+    decision = process_turn(
+        context,
+        turn,
+        today_in_tms_timezone=today_in_tms_timezone,
+        pincode_serviceable=serviceability,
+        controls=controls,
+    )
+    fields.update(
+        {
+            "collected": context.collected,
+            "pending_action": context.pending_action.value if context.pending_action else None,
+            "pending_outcome": context.pending_outcome,
+            "reminder_count": context.reminder_count,
+            "last_inbound_hash": incoming_hash,
+            "last_inbound_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    _save_fields(session, state, conversation, fields)
+
+    reply_code = decision.response_code
+    if decision.action_to_execute:
+        verified = await _execute_mock_action(
+            session,
+            conversation=conversation,
+            action=decision.action_to_execute,
+            details=decision.action_details,
+            adapter=adapter,
+            api_key=api_key,
+        )
+        if verified:
+            context.phase = ConversationPhase.RESOLVED
+            state.state = context.phase.value
+            conversation.status = ConversationStatus.RESOLVED
+            conversation.resolved_at = datetime.now(timezone.utc)
+            context.pending_action = None
+            context.pending_outcome = None
+            fields["pending_action"] = None
+            fields["pending_outcome"] = None
+            _save_fields(session, state, conversation, fields)
+            reply_code = "confirmed_action_ready"
+        else:
+            context.phase = ConversationPhase.ESCALATED
+            state.state = context.phase.value
+            conversation.status = ConversationStatus.ESCALATED
+            conversation.owner_mode = OwnerMode.PAUSED
+            reply_code = "human_requested"
+    else:
+        conversation.status = _status_for_phase(decision.phase)
+        state.state = decision.phase.value
+        if decision.escalate:
+            conversation.owner_mode = OwnerMode.PAUSED
+
+    reply = response_text(conversation.language, reply_code)
+    store_message(
+        session,
+        conversation=conversation,
+        sender="ai",
+        direction="outbound",
+        text=reply,
+        status="sent",
+    )
+    append_timeline_event(
+        session,
+        tenant_id=conversation.tenant_id,
+        awb=conversation.awb,
+        event_type="agent_message_recorded",
+        actor="ai",
+        payload={"response_code": reply_code},
+    )
+    return reply
+
+
+async def _execute_mock_action(
+    session: Session,
+    *,
+    conversation: Conversation,
+    action: ResolutionAction,
+    details: dict,
+    adapter: MockTmsAdapter,
+    api_key: str,
+) -> bool:
+    fingerprint = hashlib.sha256(
+        json.dumps(details, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    logical_key = f"{conversation.id}:{action.value}:{fingerprint}"
+    idempotency_key = hashlib.sha256(
+        f"{conversation.tenant_id}:{logical_key}".encode("utf-8")
+    ).hexdigest()
+    existing = session.scalar(
+        select(TmsOperation).where(
+            TmsOperation.tenant_id == conversation.tenant_id,
+            TmsOperation.idempotency_key == idempotency_key,
+        )
+    )
+    if existing:
+        if existing.state == OperationState.VERIFIED:
+            return True
+        if existing.state in {OperationState.UNCERTAIN, OperationState.RECONCILING}:
+            existing.state = OperationState.RECONCILING
+            result = await adapter.reconcile(api_key, idempotency_key)
+            if result and result.get("verified") is True:
+                existing.state = OperationState.VERIFIED
+                return True
+            existing.state = OperationState.NEEDS_HUMAN
+            existing.error_code = "mock_reconciliation_inconclusive"
+        return False
+
+    operation = TmsOperation(
+        tenant_id=conversation.tenant_id,
+        conversation_id=conversation.id,
+        awb=conversation.awb,
+        operation_type=action.value,
+        logical_operation_key=logical_key,
+        idempotency_key=idempotency_key,
+        request_fingerprint=fingerprint,
+        state=OperationState.CLAIMED,
+        attempt_count=1,
+    )
+    session.add(operation)
+    session.flush()
+
+    try:
+        if action == ResolutionAction.REATTEMPT:
+            from datetime import date
+
+            attempt_date = date.fromisoformat(str(details["scheduled_date"]))
+            result = await adapter.create_reattempt(
+                api_key,
+                conversation.awb,
+                attempt_date,
+                DeliverySlot(str(details["slot"])),
+                idempotency_key,
+            )
+        elif action == ResolutionAction.ADDRESS_UPDATE:
+            result = await adapter.update_address(
+                api_key,
+                conversation.awb,
+                {key: str(value) for key, value in details.items()},
+                idempotency_key,
+            )
+        elif action == ResolutionAction.PREPAID:
+            result = await adapter.start_prepaid(api_key, conversation.awb, idempotency_key)
+        else:
+            result = await adapter.confirm_rto(api_key, conversation.awb, idempotency_key)
+    except (KeyError, ValueError):
+        operation.state = OperationState.NEEDS_HUMAN
+        operation.error_code = "mock_action_failed"
+        return False
+    if result.get("verified") is not True:
+        operation.state = OperationState.NEEDS_HUMAN
+        operation.error_code = "mock_verification_failed"
+        return False
+    operation.state = OperationState.VERIFIED
+    operation.tms_reference = result.get("reference")
+    operation.response_metadata = {"verified": True, "adapter": "local_mock"}
+    outcome = session.scalar(
+        select(ShipmentOutcome).where(ShipmentOutcome.conversation_id == conversation.id)
+    )
+    details_ciphertext = _cipher().encrypt(
+        json.dumps(details, ensure_ascii=False, sort_keys=True),
+        associated_data=f"{conversation.tenant_id}:{conversation.id}:outcome".encode(),
+    )
+    if outcome is None:
+        outcome = ShipmentOutcome(
+            conversation_id=conversation.id,
+            operation_id=operation.id,
+            outcome=action.value,
+            details_ciphertext=details_ciphertext,
+            confirmed_at=datetime.now(timezone.utc),
+            verified_at=datetime.now(timezone.utc),
+        )
+        session.add(outcome)
+    else:
+        outcome.operation_id = operation.id
+        outcome.outcome = action.value
+        outcome.details_ciphertext = details_ciphertext
+        outcome.confirmed_at = datetime.now(timezone.utc)
+        outcome.verified_at = datetime.now(timezone.utc)
+    append_timeline_event(
+        session,
+        tenant_id=conversation.tenant_id,
+        awb=conversation.awb,
+        event_type="tms_action_verified",
+        actor="tms_mock",
+        payload={"operation": action.value, "reference": result.get("reference")},
+    )
+    return True
+
+
+async def _apply_opt_out(
+    session: Session,
+    *,
+    conversation: Conversation,
+    adapter: MockTmsAdapter,
+    api_key: str,
+) -> str:
+    conversation.status = ConversationStatus.OPTED_OUT
+    conversation.owner_mode = OwnerMode.CLOSED
+    cancel_pending_jobs(session, conversation.id)
+    cancel_pending_outbound(session, conversation.id)
+    identity_hash = conversation.customer_identity_hash
+    if identity_hash:
+        existing = session.scalar(
+            select(CustomerOptOut).where(
+                CustomerOptOut.tenant_id == conversation.tenant_id,
+                CustomerOptOut.identity_hash == identity_hash,
+                CustomerOptOut.scope == "all_automated",
+            )
+        )
+        if existing is None:
+            session.add(
+                CustomerOptOut(
+                    tenant_id=conversation.tenant_id,
+                    identity_hash=identity_hash,
+                    scope="all_automated",
+                    conversation_id=conversation.id,
+                )
+            )
+        idempotency_key = hashlib.sha256(
+            f"optout:{conversation.tenant_id}:{identity_hash}".encode()
+        ).hexdigest()
+        operation = session.scalar(
+            select(TmsOperation).where(
+                TmsOperation.tenant_id == conversation.tenant_id,
+                TmsOperation.idempotency_key == idempotency_key,
+            )
+        )
+        if operation is None:
+            operation = TmsOperation(
+                tenant_id=conversation.tenant_id,
+                conversation_id=conversation.id,
+                awb=conversation.awb,
+                operation_type="opt_out",
+                logical_operation_key=f"optout:{conversation.id}",
+                idempotency_key=idempotency_key,
+                request_fingerprint=hashlib.sha256(identity_hash.encode()).hexdigest(),
+                state=OperationState.CLAIMED,
+                attempt_count=1,
+            )
+            session.add(operation)
+            session.flush()
+            try:
+                result = await adapter.opt_out(api_key, identity_hash, idempotency_key)
+            except (ValueError, RuntimeError):
+                result = {"verified": False}
+            if result.get("verified") is True:
+                operation.state = OperationState.VERIFIED
+                operation.tms_reference = result.get("reference")
+                operation.response_metadata = {"verified": True, "adapter": "local_mock"}
+            else:
+                operation.state = OperationState.NEEDS_HUMAN
+                operation.error_code = "opt_out_verification_failed"
+        if operation.state == OperationState.VERIFIED:
+            outcome = session.scalar(
+                select(ShipmentOutcome).where(ShipmentOutcome.conversation_id == conversation.id)
+            )
+            encrypted_details = _cipher().encrypt(
+                "{}", associated_data=f"{conversation.tenant_id}:{conversation.id}:outcome".encode()
+            )
+            if outcome is None:
+                session.add(
+                    ShipmentOutcome(
+                        conversation_id=conversation.id,
+                        operation_id=operation.id,
+                        outcome="opt_out",
+                        details_ciphertext=encrypted_details,
+                        confirmed_at=datetime.now(timezone.utc),
+                        verified_at=datetime.now(timezone.utc),
+                    )
+                )
+            else:
+                outcome.operation_id = operation.id
+                outcome.outcome = "opt_out"
+                outcome.details_ciphertext = encrypted_details
+                outcome.verified_at = datetime.now(timezone.utc)
+    state = session.get(ConversationState, conversation.id)
+    if state:
+        state.state = ConversationPhase.OPTED_OUT.value
+    append_timeline_event(
+        session,
+        tenant_id=conversation.tenant_id,
+        awb=conversation.awb,
+        event_type="customer_opted_out",
+        actor="customer",
+        payload={},
+    )
+    return response_text(conversation.language, "opt_out_confirmed_once")
+
+
+def _load_fields(state: ConversationState, conversation: Conversation) -> dict:
+    if not state.collected_fields_ciphertext:
+        return {}
+    raw = _cipher().decrypt(
+        state.collected_fields_ciphertext,
+        associated_data=f"{conversation.tenant_id}:{conversation.id}:state".encode(),
+    )
+    return json.loads(raw)
+
+
+def _save_fields(
+    session: Session, state: ConversationState, conversation: Conversation, fields: dict
+) -> None:
+    state.collected_fields_ciphertext = _cipher().encrypt(
+        json.dumps(fields, ensure_ascii=False, sort_keys=True),
+        associated_data=f"{conversation.tenant_id}:{conversation.id}:state".encode(),
+    )
+
+
+def _status_for_phase(phase: ConversationPhase) -> ConversationStatus:
+    return ConversationStatus(phase.value)
