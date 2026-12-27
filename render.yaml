@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: docker
+    plan: 0.5c-512mb
+    healthCheckPath: /health/ready
+    autoDeployTrigger: off
+    numInstances: 1
+    disk:
+      name: ndr-rescue-runtime
+      mountPath: /app/runtime
+      sizeGB: 1
+    envVars:
+      - key: APP_ENV
+        value: pilot
+      - key: DATABASE_URL
+        value: sqlite:////app/runtime/ndr_rescue.db
+      - key: TMS_MODE
+        value: live
+      - key: TMS_BASE_URL
+        value: https://d2fx6o52qv8n2b.cloudfront.net
+      - key: DELLIVERY_TMS_KEY
+        sync: false
+      - key: OPS_TOKENS
+        sync: false
+      - key: MESSAGE_ENCRYPTION_KEY
+        sync: false
+      - key: CUSTOMER_IDENTITY_HMAC_KEY
+        sync: false
+      - key: CHANNEL_MODE
+        value: disabled
+      - key: EVAL_HOOKS
+        value: "0"
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
+      - key: REMINDER_DELAY_MINUTES
+        value: "30"
+      - key: DESK_ESCALATION_DELAY_MINUTES
+        value: "60"

@@ -35,7 +35,7 @@ type Metrics = {
   cost_assumptions?: { llm_cost_per_customer_turn_inr?: number; channel_cost_per_outbound_message_inr?: number };
 };
 
-const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+const apiBase = import.meta.env.VITE_API_BASE_URL ?? "";
 const filterNames = ["brand", "city", "reason", "language", "status", "needs_human"] as const;
 type FilterName = (typeof filterNames)[number];
 

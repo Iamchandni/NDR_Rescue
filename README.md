@@ -1,54 +1,90 @@
 # Dellivery NDR Rescue
 
-Single-service FastAPI pilot with SQLite, a React console served as static files, a LangGraph conversation workflow, the Dellivery TMS adapter, and an evaluation runner. The sandbox API contract was verified with authenticated reads and writes on synthetic NDRs. The local `.env` is configured for `TMS_MODE=live`. Customer message delivery remains disabled because no WhatsApp/provider integration credentials were supplied.
+Single-service FastAPI pilot with a React console served by FastAPI, SQLite persistence, a LangGraph workflow, and a live Dellivery TMS sandbox adapter. `render.yaml` describes a public Render web service. It has not been deployed and there is no live app URL yet.
 
-## Local setup
+## Setup
 
-Requirements: Python 3.12. The Docker image also builds the Vite console with Node 22.
+Requirements for local use: Python 3.12. Docker builds the frontend with Node 22.
 
-1. Keep the supplied private input pack in `data/`. That directory is ignored by Git and mounted read-only.
-2. Set `DELLIVERY_TMS_KEY` in `.env`, along with distinct encryption/HMAC secrets and an ops bearer token. Do not put keys in source or logs.
-3. Start the one-service app:
+1. Copy `.env.example` to `.env` and keep `.env` private. Keep the supplied `data/` pack local; it is git-ignored and is not copied into the deployment image.
+2. Set `TMS_MODE=live`, `DELLIVERY_TMS_KEY`, `TMS_BASE_URL`, and `CHANNEL_MODE=disabled` for the current sandbox setup. Generate a fresh 32-byte URL-safe base64 `MESSAGE_ENCRYPTION_KEY`, a separate random `CUSTOMER_IDENTITY_HMAC_KEY`, and a random bearer token for `OPS_TOKENS`.
+3. For a local Docker run, use `docker compose up --build`. The console and API share port 8000. SQLite uses `runtime_data`.
+4. For Render, create a Blueprint from `render.yaml`, supply the four secret values when prompted, and deploy from the connected repository. The blueprint uses one instance and a persistent SQLite disk. Render persistent disks require a paid compute plan; creating the service can incur charges. Review [Render persistent disk behavior](https://render.com/docs/disks) before creating the service. This repo has no connected Render account or Git remote, so publishing has not been performed.
 
-   ```powershell
-   docker compose up --build
-   ```
+`/health/live` is liveness; `/health/ready` checks the database. API docs are at `/docs`. The static console first opens without a token; its operations APIs require a bearer token.
 
-The app is at http://localhost:8000, API docs at http://localhost:8000/docs, liveness at `/health/live`, and readiness at `/health/ready`. SQLite data is stored in the `runtime_data` Docker volume. Docker runtime/build has not been verified in this environment.
+## Test login
 
-For a local Python run, install the project, set `PYTHONPATH=backend`, configure the same environment variables, and run `uvicorn ndr_rescue.main:app --reload`.
+There is no username/password login endpoint. The console accepts a bearer token in its sign-in screen.
 
-## Evaluation
+| Use | Login |
+|---|---|
+| Local or deployed ops-admin test | Set `OPS_TOKENS` to `token|ops_admin|local-admin|tenant-id`, then enter `token` in the console. Use a newly generated token; do not reuse or publish one. |
+| Read-only/agent role | Set a separate entry `token|ops_agent|agent-name|tenant-id`; use that entry's token in the console. |
 
-The required evaluation hooks are disabled by default. Set `EVAL_HOOKS=1` to expose `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. They use the mock TMS and are not a live channel.
+For live TMS mode, `tenant-id` is `LiveTmsAdapter.tenant_for_api_key(DELLIVERY_TMS_KEY)`. The local `.env` has a generated admin token scoped to its configured TMS key. No test token is committed to this public repository.
 
-Run the supplied 300-case fixed-clock replay:
+## Feature status
+
+| Feature | Status |
+|---|---|
+| TMS sandbox reads and writes | Live adapter implemented; response shapes checked against sandbox; synthetic re-attempt, address, prepaid, RTO, and opt-out writes verified by shipment reads |
+| TMS pagination and limits | 50 per page, 30 requests/minute/key, `Retry-After`, 5xx/timeouts, per-key client/limiter, persisted poll cursor |
+| Conversation workflow | LangGraph extraction, deterministic policy, multilingual reviewed templates, confirmation gates, STOP and handoff rules |
+| PII boundary | Phone identity HMACed before persistence; name/phone omitted from adapter records; address text stays out of LLM input; corpus-wide masking recall is not proven |
+| Ops console | Inbox filters, conversation/timeline, metrics, takeover/release and authenticated API |
+| Customer channel | Disabled. No WhatsApp/provider credentials or inbound webhook are configured; no customer delivery is claimed |
+| Evaluation hooks | Disabled by default; `EVAL_HOOKS=1` exposes the exact endpoints below. Use mock mode for the local harness |
+| Web deployment | Render Blueprint prepared; not deployed; incognito URL is not yet available |
+| Build checks | Python tests and Vite production build pass; Docker image build remains unverified because Docker daemon is unavailable |
+
+Latest verified test run: `python -m pytest -q` with `TMS_MODE=mock` and `CHANNEL_MODE=disabled`: **40 passed, 1 skipped**. The Vite production build passes, and a local static/API smoke check returned `/` 200, `/health/ready` 200, and unauthenticated `/api/ops/inbox` 401. `python -m eval.run`: 300/300 predictions, 67.7% action accuracy, 0 safety failures, 0 duplicate-write failures. Address-line and landmark accuracy are 23.6%; pincode accuracy is 36.4%. The skipped test needs `TEST_DATABASE_URL`.
+
+## AI usage log
+
+The LangGraph nodes are named `extract`, `serviceability`, and `policy`. The configured OpenAI-compatible provider is optional; if `LLM_BASE_URL`, `LLM_API_KEY`, or `LLM_MODEL` is missing, `RuleBasedLocalProvider` handles extraction. The model boundary receives locally reduced intent/slot context, not the raw phone, customer name, or address. Customer-facing text comes from templates.
+
+This app does not currently persist a per-request provider usage ledger. Console cost-per-rescued values are estimates from `LLM_COST_PER_REQUEST_INR` and `CHANNEL_COST_PER_MESSAGE_INR`, not provider billing records. For an auditable AI usage log, enable provider-side request logging with PII redaction before using a live model; no raw prompts should be logged here.
+
+## HTTP endpoints (names preserved)
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/ndr?status=open|closed&page=1&per_page=50` | Paginated NDR events (`next_page` is null at the end) |
+| `GET /v1/ndr?awb=` | NDR lookup by AWB |
+| `GET /v1/shipments/{awb}` | Shipment status and timeline |
+| `POST /v1/shipments/{awb}/reattempt` | Re-attempt: `date`, `slot`, `note` |
+| `POST /v1/shipments/{awb}/address` | Address: `line1`, `landmark`, `city`, `pincode` |
+| `POST /v1/shipments/{awb}/payment-mode` | Prepaid: `{"mode":"prepaid"}` |
+| `POST /v1/shipments/{awb}/rto` | RTO with `reason` |
+| `POST /v1/shipments/{awb}/opt-out` | Shipment opt-out `{}` |
+| `GET /v1/pincodes/{pincode}` | Pincode validity and serviceability |
+| `POST /v1/sandbox/tenants` | Sandbox tenant/key creation (`{"name":...}`) |
+| `POST /v1/sandbox/ndr` | Synthetic NDR creation |
+| `POST /v1/webhooks` | Optional NDR webhook registration |
+
+TMS auth remains `Authorization: Bearer <key>`. Writes use `Idempotency-Key` and are verified using `GET /v1/shipments/{awb}`.
+
+Operations API paths remain under `/api/ops`: `GET /inbox`, `GET /conversations/{conversation_id}`, `POST /conversations/{conversation_id}/assignment`, `POST /conversations/{conversation_id}/takeover`, `POST /conversations/{conversation_id}/ai-control`, `POST /conversations/{conversation_id}/release`, `POST /conversations/{conversation_id}/messages`, `GET /metrics`, and `PUT /integrations/tms`.
+
+When enabled, evaluation hooks retain their exact contract:
+
+- `POST /api/eval/conversations` with `{"awb","tms_api_key"}` returns `{"conversation_id","messages":[{"text"}]}`.
+- `POST /api/eval/conversations/{id}/messages` with `{"text"}` returns `{"messages":[{"text"}]}` after actions finish.
+
+## TMS adapter tool names (preserved)
+
+`TmsPort` methods remain `get_ndr_by_awb`, `list_ndrs`, `is_pincode_serviceable`, `create_reattempt`, `update_address`, `start_prepaid`, `confirm_rto`, `opt_out`, and `reconcile`.
+
+## Local checks
 
 ```powershell
 $env:PYTHONPATH = "backend"
+$env:TMS_MODE = "mock"
+$env:CHANNEL_MODE = "disabled"
+python -m pytest -q
+python -m compileall -q backend eval tests
 python -m eval.run
 ```
 
-It prints overall, per-language, and per-action action accuracy, other structured metrics, mismatch count, safety failures, and duplicate-write failures. JSON and text reports are written under ignored `reports/`.
-
-## Checks
-
-```powershell
-$env:PYTHONPATH = "backend"
-python -m pytest -q
-python -m compileall -q backend eval tests
-```
-
-Latest run: 38 passed and 1 skipped. The replay covered 300/300 records; action accuracy was 67.7%, with 0 safety failures and 0 duplicate-write failures. Address-field accuracy is incomplete. See `docs/implementation_plan.md` for phase status and blockers.
-
-## Safety and operating limits
-
-- Operations APIs require bearer-token authentication and role/tenant checks.
-- Message and structured customer data are encrypted at rest; phone identities are stored as tenant-scoped HMACs. PII masking and local address parsing are applied at the LLM boundary. Corpus-wide masking recall has not been proven.
-- The configured LLM client receives locally reduced intent/slot data and can be omitted; rules continue to operate without it. Customer-facing messages use templates.
-- Cost defaults are assumptions, not supplier quotes: ₹0.05 per LLM request and ₹0.20 per outbound channel message. The console labels these estimates.
-- The live TMS adapter uses the verified endpoint shapes, retries 5xx/timeouts, honors `Retry-After`, limits requests to 30/minute per key, reuses idempotency keys, and verifies writes with shipment reads. Synthetic sandbox checks passed for re-attempt, address, prepaid, RTO, and opt-out. The persisted poll cursor resumes after rate limits.
-- Customer channel delivery is disabled (`CHANNEL_MODE=disabled`). The app does not send WhatsApp messages or treat the mock sink as a real delivery provider. Set up an approved channel integration before customer outreach.
-- This workspace has no deployment target or publishing credentials. The pilot has not been deployed or published to GitHub.
-
-See [discovery](docs/discovery.md), [architecture](docs/architecture.md), and [implementation plan](docs/implementation_plan.md).
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [implementation plan](docs/implementation_plan.md).

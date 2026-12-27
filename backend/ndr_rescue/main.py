@@ -90,11 +90,6 @@ app.include_router(operations_router)
 if get_settings().evaluation_mode:
     app.include_router(evaluation_router)
 
-static_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
-if static_dir.is_dir():
-    app.mount("/", StaticFiles(directory=static_dir, html=True), name="web")
-
-
 @app.get("/health/live", tags=["health"])
 def live() -> dict[str, str]:
     return {"status": "live"}
@@ -105,3 +100,8 @@ def ready() -> dict[str, str]:
     with get_engine().connect() as connection:
         connection.execute(text("SELECT 1"))
     return {"status": "ready"}
+
+
+static_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+if static_dir.is_dir():
+    app.mount("/", StaticFiles(directory=static_dir, html=True), name="web")
