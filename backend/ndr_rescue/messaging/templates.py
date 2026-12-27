@@ -149,3 +149,17 @@ def response_text(language: str | None, response_code: str) -> str:
             response_code, TEMPLATES[language_key]["continue_reason_discovery"]
         ),
     )
+
+
+def select_language(preferred_language: str | None, city: str | None) -> str:
+    preferred = (preferred_language or "").casefold()
+    if preferred in TEMPLATES:
+        return preferred
+    normalized_city = (city or "").casefold().strip()
+    if normalized_city in {"chennai", "coimbatore"}:
+        return "ta"
+    if normalized_city in {"lucknow", "patna"}:
+        return "hi"
+    if normalized_city == "delhi":
+        return "hinglish"
+    return "en"

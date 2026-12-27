@@ -13,7 +13,12 @@ from ndr_rescue.models import Conversation, ConversationStatus, TmsCredential
 from ndr_rescue.security import MessageCipher
 from ndr_rescue.services.ingestion import ingest_all_pages
 from ndr_rescue.services.outbox import claim_next_outbound, mark_message_sent
-from ndr_rescue.services.scheduler import claim_due_job, queue_claimed_reminder
+from ndr_rescue.services.scheduler import (
+    DESK_ESCALATION_KIND,
+    claim_due_job,
+    escalate_claimed_job,
+    queue_claimed_reminder,
+)
 from ndr_rescue.services.timeline import append_timeline_event
 from ndr_rescue.tms.credentials import load_api_key
 from ndr_rescue.tms.factory import get_tms_adapter
@@ -72,9 +77,14 @@ async def _queue_one_reminder() -> None:
             with session.begin():
                 job = claim_due_job(session, worker_id)
                 if job is not None:
-                    queued = queue_claimed_reminder(session, job.id)
-                    if queued:
-                        logger.info("single_reminder_queued")
+                    if job.kind == DESK_ESCALATION_KIND:
+                        escalated = escalate_claimed_job(session, job.id)
+                        if escalated:
+                            logger.info("no_reply_escalated_to_desk")
+                    else:
+                        queued = queue_claimed_reminder(session, job.id)
+                        if queued:
+                            logger.info("single_reminder_queued")
         except Exception as exc:
             session.rollback()
             logger.error("reminder_job_failed", extra={"error_type": type(exc).__name__})
@@ -134,16 +144,17 @@ async def run_once() -> None:
             break
 
 
-async def run_forever() -> None:
+async def run_forever(stop: threading.Event | None = None) -> None:
+    stop = stop or stop_event
     logging.basicConfig(
         level=get_settings().log_level,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     logger.info("worker_started", extra={"mode": get_settings().tms_mode})
-    while not stop_event.is_set():
+    while not stop.is_set():
         await run_once()
         for _ in range(get_settings().poll_interval_seconds):
-            if stop_event.is_set():
+            if stop.is_set():
                 break
             await asyncio.sleep(1)
     logger.info("worker_stopped")

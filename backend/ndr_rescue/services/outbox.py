@@ -99,7 +99,11 @@ def claim_next_outbound(
 
 
 def mark_message_sent(
-    session: Session, message_id: UUID, channel_message_id: str
+    session: Session,
+    message_id: UUID,
+    channel_message_id: str,
+    *,
+    now: datetime | None = None,
 ) -> None:
     message = session.scalar(
         select(ConversationMessage).where(ConversationMessage.id == message_id).with_for_update()
@@ -107,29 +111,26 @@ def mark_message_sent(
     if message is None or message.status != "sending":
         raise LookupError("Outbound message claim not found")
     message.status = "sent"
-    message.sent_at = datetime.now(timezone.utc)
+    message.sent_at = now or datetime.now(timezone.utc)
     message.channel_message_id = channel_message_id
     message.lease_owner = None
     message.lease_until = None
-    if message.idempotency_key and message.idempotency_key.startswith("reminder:"):
-        conversation = session.scalar(
-            select(Conversation)
-            .where(Conversation.id == message.conversation_id)
-            .with_for_update()
-        )
-        if conversation and conversation.status.value not in {"opted_out", "resolved"}:
-            from ndr_rescue.models import ConversationStatus, OwnerMode
-            from ndr_rescue.services.timeline import append_timeline_event
+    if message.idempotency_key and message.idempotency_key.startswith(("initial:", "reminder:")):
+        from ndr_rescue.config import get_settings
+        from ndr_rescue.services.scheduler import schedule_desk_escalation, schedule_first_reminder
 
-            conversation.status = ConversationStatus.ESCALATED
-            conversation.owner_mode = OwnerMode.PAUSED
-            append_timeline_event(
+        settings = get_settings()
+        if message.idempotency_key.startswith("initial:"):
+            schedule_first_reminder(
                 session,
-                tenant_id=conversation.tenant_id,
-                awb=conversation.awb,
-                event_type="escalated_after_single_reminder",
-                actor="scheduler",
-                payload={},
+                message.conversation_id,
+                message.sent_at + timedelta(minutes=settings.reminder_delay_minutes),
+            )
+        else:
+            schedule_desk_escalation(
+                session,
+                message.conversation_id,
+                message.sent_at + timedelta(minutes=settings.desk_escalation_delay_minutes),
             )
 
 
@@ -140,6 +141,20 @@ def cancel_pending_outbound(session: Session, conversation_id: UUID) -> int:
             ConversationMessage.conversation_id == conversation_id,
             ConversationMessage.direction == "outbound",
             ConversationMessage.status == "queued",
+        )
+        .values(status="cancelled")
+    )
+    return int(result.rowcount or 0)
+
+
+def cancel_queued_reminder(session: Session, conversation_id: UUID) -> int:
+    result = session.execute(
+        update(ConversationMessage)
+        .where(
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.direction == "outbound",
+            ConversationMessage.status == "queued",
+            ConversationMessage.idempotency_key.like("reminder:%"),
         )
         .values(status="cancelled")
     )

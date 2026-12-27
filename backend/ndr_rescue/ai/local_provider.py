@@ -24,38 +24,61 @@ class RuleBasedLocalProvider(LanguageUnderstandingProvider):
         reason = NdrReason(allowed_context["reason_code"])
         prior_language = allowed_context.get("prior_language")
         language = self._language(text, prior_language)
+        abusive = self._contains(
+            text,
+            "idiot",
+            "stupid",
+            "shut up",
+            "fuck",
+            "asshole",
+            "bitch",
+            "pagal",
+            "bewakoof",
+            "badtameez",
+            "bakwas",
+            "chutiya",
+            "gadha",
+            "\u092c\u0947\u0935\u0915\u0942\u092b",
+            "\u092e\u0942\u0930\u094d\u0916",
+            "\u0928\u093e\u0932\u093e\u092f\u0915",
+            "\u0917\u0927\u093e",
+            "\u092c\u0915\u0935\u093e\u0938",
+            "\u0bae\u0bc1\u0b9f\u0bcd\u0b9f\u0bbe\u0bb3\u0bcd",
+            "\u0baa\u0bc8\u0ba4\u0bcd\u0ba4\u0bbf\u0baf\u0bae\u0bcd",
+            "\u0bae\u0bc2\u0b9f\u0ba9\u0bcd",
+        )
 
         if detect_customer_controls(masked_message).confirmed:
             intent = Intent.CONFIRM
-        elif self._contains(text, "i never ordered", "never ordered", "maine order nahi", "à¤®à¥ˆà¤‚à¤¨à¥‡ à¤‘à¤°à¥à¤¡à¤° à¤¨à¤¹à¥€à¤‚", "à®¨à®¾à®©à¯ à®†à®°à¯à®Ÿà®°à¯ à®šà¯†à®¯à¯à®¯à®µà®¿à®²à¯à®²à¯ˆ"):
+        elif self._contains(text, "i never ordered", "never ordered", "maine order nahi", "मैंने ऑर्डर नहीं", "நான் ஆர்டர் செய்யவில்லை"):
             intent = Intent.NEVER_ORDERED
-        elif self._contains(text, "brother ordered", "someone at home ordered", "à¤­à¤¾à¤ˆ à¤¨à¥‡ à¤‘à¤°à¥à¤¡à¤°", "à®µà¯€à®Ÿà¯à®Ÿà®¿à®²à¯ à®†à®°à¯à®Ÿà®°à¯"):
+        elif self._contains(text, "brother ordered", "someone at home ordered", "भाई ने ऑर्डर", "வீட்டில் ஆர்டர்"):
             intent = Intent.HOUSEHOLD_ORDERED
-        elif self._contains(text, "no one ordered", "nobody ordered", "kisi ne order nahi", "à¤•à¤¿à¤¸à¥€ à¤¨à¥‡ à¤¨à¤¹à¥€à¤‚", "à®¯à®¾à®°à¯à®®à¯ à®†à®°à¯à®Ÿà®°à¯ à®šà¯†à®¯à¯à®¯à®µà®¿à®²à¯à®²à¯ˆ"):
+        elif self._contains(text, "no one ordered", "nobody ordered", "kisi ne order nahi", "किसी ने नहीं", "யாரும் ஆர்டர் செய்யவில்லை"):
             intent = Intent.HOUSEHOLD_NOT_ORDERED
         elif self._contains(text, "address", "flat", "landmark", "pincode", "pin code", "address correction"):
             intent = Intent.ADDRESS_CORRECTION
-        elif self._contains(text, "prepaid", "pay online", "payment link", "à¤‘à¤¨à¤²à¤¾à¤‡à¤¨ à¤­à¥à¤—à¤¤à¤¾à¤¨", "à®®à¯à®©à¯à®ªà®£à®®à¯"):
+        elif self._contains(text, "prepaid", "pay online", "payment link", "ऑनलाइन भुगतान", "முன்பணம்"):
             intent = Intent.PREPAID
-        elif self._contains(text, "human", "agent", "call me", "à¤‘à¤ªà¤°à¥‡à¤Ÿà¤°", "à®®à®©à®¿à®¤à®°à¯"):
+        elif self._contains(text, "human", "agent", "call me", "ऑपरेटर", "மனிதர்"):
             intent = Intent.HUMAN
         elif self._contains(text, "refund", "discount", "free delivery", "free shipping", "waiver"):
             intent = Intent.NO_PROMISE
-        elif self._contains(text, "no", "don't want", "dont want", "refuse", "à®µà¯‡à®£à¯à®Ÿà®¾à®®à¯"):
+        elif self._contains(text, "no", "don't want", "dont want", "refuse", "வேண்டாம்"):
             intent = Intent.REFUSE
         elif self._contains(
             text,
             "tomorrow",
             "today",
             "parso",
-            "à¤ªà¤°à¤¸à¥‹à¤‚",
-            "à¤•à¤²",
-            "à®¨à®¾à®³à¯ˆ",
+            "परसों",
+            "कल",
+            "நாளை",
             "morning",
             "afternoon",
             "evening",
-            "à®•à®¾à®²à¯ˆ",
-            "à®®à®¾à®²à¯ˆ",
+            "காலை",
+            "மாலை",
         ):
             intent = Intent.REATTEMPT
         elif reason == NdrReason.ADDRESS_ISSUE:
@@ -81,6 +104,7 @@ class RuleBasedLocalProvider(LanguageUnderstandingProvider):
             household_ordered=(intent == Intent.HOUSEHOLD_ORDERED)
             if intent in {Intent.HOUSEHOLD_ORDERED, Intent.HOUSEHOLD_NOT_ORDERED}
             else None,
+            abusive=abusive,
         )
 
     @staticmethod
@@ -112,23 +136,23 @@ class RuleBasedLocalProvider(LanguageUnderstandingProvider):
             for weekday, words in weekdays:
                 if any(word in text for word in words):
                     return (weekday - today.weekday()) % 7
-        if re.search(r"\b(today|aaj)\b|à¤†à¤œ|à®‡à®©à¯à®±à¯", text):
+        if re.search(r"\b(today|aaj)\b|आज|இன்று", text):
             return 0
-        if re.search(r"\b(tomorrow|kal)\b|à¤•à¤²|à®¨à®¾à®³à¯ˆ", text):
-            return 1
-        if re.search(r"\b(day after tomorrow|parso)\b|à¤ªà¤°à¤¸à¥‹à¤‚|à®¨à®¾à®³à¯ˆ à®®à®±à¯à®¨à®¾à®³à¯", text):
+        if re.search(r"\b(day after tomorrow|parso)\b|परसों|நாளை மறுநாள்", text):
             return 2
-        if re.search(r"\b(3 days?|three days?)\b|à¤¤à¥€à¤¨ à¤¦à¤¿à¤¨|à®®à¯‚à®©à¯à®±à¯ à®¨à®¾à®Ÿà¯à®•à®³à¯", text):
+        if re.search(r"\b(3 days?|three days?)\b|तीन दिन|மூன்று நாட்கள்", text):
             return 3
+        if re.search(r"\b(tomorrow|kal)\b|कल|நாளை", text):
+            return 1
         return None
 
     @staticmethod
     def _slot(text: str) -> DeliverySlot | None:
-        if re.search(r"\b(morning|subah)\b|à¤¸à¥à¤¬à¤¹|à®•à®¾à®²à¯ˆ", text):
+        if re.search(r"\b(morning|subah)\b|सुबह|காலை", text):
             return DeliverySlot.MORNING
-        if re.search(r"\b(afternoon|dopahar)\b|à¤¦à¥‹à¤ªà¤¹à¤°|à®®à®¤à®¿à®¯à®®à¯", text):
+        if re.search(r"\b(afternoon|dopahar)\b|दोपहर|மதியம்", text):
             return DeliverySlot.AFTERNOON
-        if re.search(r"\b(evening|shaam)\b|à¤¶à¤¾à¤®|à®®à®¾à®²à¯ˆ", text):
+        if re.search(r"\b(evening|shaam)\b|शाम|மாலை", text):
             return DeliverySlot.EVENING
         return None
 

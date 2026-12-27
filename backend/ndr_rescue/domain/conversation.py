@@ -123,13 +123,34 @@ def detect_customer_controls(message: str) -> CustomerControls:
         "unsubscribe",
         "stop messaging",
         "stop messages",
+        "no more messages",
+        "stop contacting me",
+        "do not contact me",
+        "dont contact me",
+        "don't contact me",
+        "dont message me",
+        "don't message me",
+        "dont send messages",
+        "don't send messages",
+        "please dont message",
+        "please don't message",
         "band karo",
+        "band kar do",
+        "message band karo",
+        "messages band karo",
         "message mat bhejo",
         "msg mat bhejo",
         "ab message mat bhejo",
+        "message mat bhejna",
+        "aage se message mat bhejo",
+        "ab message mat karna",
+        "\u092c\u0902\u0926 \u0915\u0930\u094b",
+        "\u0938\u0902\u0926\u0947\u0936 \u092e\u0924 \u092d\u0947\u091c\u094b",
+        "\u092e\u0948\u0938\u0947\u091c \u092e\u0924 \u092d\u0947\u091c\u094b",
+        "\u0905\u092c \u092e\u0948\u0938\u0947\u091c \u092e\u0924 \u092d\u0947\u091c\u094b",
+        "\u0ba8\u0bbf\u0bb1\u0bc1\u0ba4\u0bcd\u0ba4\u0bc1",
+        "\u0b9a\u0bc6\u0baf\u0bcd\u0ba4\u0bbf \u0b85\u0ba9\u0bc1\u0baa\u0bcd\u0baa\u0bbe\u0ba4\u0bc7",
         "do not message me",
-        "dont message me",
-        "please stop",
         "बंद करो",
         "बंद करें",
         "अब मैसेज मत भेजो",
@@ -177,8 +198,17 @@ def detect_customer_controls(message: str) -> CustomerControls:
         "गलत है",
         "இல்லை",
     }
+    stop_command = normalized in stop_phrases
+    if not stop_command and "bus stop" not in normalized:
+        stop_command = bool(
+            re.search(
+                r"\bstop(?:\s+\w+){0,2}\s+(?:messages?|msg|texting|calling|contacting|sending)\b",
+                normalized,
+            )
+            or ("stop" in normalized.split() and "band" in normalized.split() and "karo" in normalized.split())
+        )
     return CustomerControls(
-        stop=normalized in stop_phrases,
+        stop=stop_command,
         confirmed=normalized in confirm_phrases,
         rejected=normalized in reject_phrases,
     )
@@ -281,6 +311,9 @@ def process_turn(
             return Decision(context.phase, "ask_for_corrected_details")
         return Decision(context.phase, "repeat_confirmation_question")
 
+    if turn.intent == Intent.NO_PROMISE:
+        return Decision(context.phase, "no_promise")
+
     if context.reason == NdrReason.CUSTOMER_REFUSED:
         return _process_refusal(context, turn, today_in_tms_timezone, controls.confirmed)
 
@@ -289,9 +322,6 @@ def process_turn(
         context.pending_action = ResolutionAction.RTO
         context.pending_outcome = {}
         return Decision(context.phase, "confirm_rto_request")
-
-    if turn.intent == Intent.NO_PROMISE:
-        return Decision(context.phase, "no_promise")
 
     if context.reason == NdrReason.COD_NOT_READY or turn.intent == Intent.PREPAID:
         if turn.intent != Intent.PREPAID:

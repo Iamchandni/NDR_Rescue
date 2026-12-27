@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -56,16 +57,20 @@ class TmsTransport:
         credential_fingerprint: str,
         *,
         max_attempts: int = 4,
+        total_budget_seconds: float = 12.0,
         base_delay_seconds: float = 0.5,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[float, float], float] = random.uniform,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least one")
+        if total_budget_seconds <= 0:
+            raise ValueError("total_budget_seconds must be positive")
         self.client = client
         self.limiter = limiter
         self.credential_fingerprint = credential_fingerprint
         self.max_attempts = max_attempts
+        self.total_budget_seconds = total_budget_seconds
         self.base_delay_seconds = base_delay_seconds
         self.sleep = sleep
         self.jitter = jitter
@@ -92,21 +97,37 @@ class TmsTransport:
         is_write = verb not in SAFE_METHODS
         may_retry = not is_write or has_idempotency_key
         attempts = self.max_attempts if may_retry else 1
+        deadline = time.monotonic() + self.total_budget_seconds
 
         for attempt in range(attempts):
-            await self.limiter.acquire(self.credential_fingerprint, priority=priority)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if is_write:
+                    raise TmsUncertainWriteError()
+                raise TmsTransportError("TMS request exceeded its total time budget")
             try:
-                response = await self.client.request(
-                    verb, path, headers=request_headers, params=params, json=json
+                await asyncio.wait_for(
+                    self.limiter.acquire(self.credential_fingerprint, priority=priority),
+                    timeout=remaining,
                 )
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except TimeoutError as exc:
+                if is_write:
+                    raise TmsUncertainWriteError() from exc
+                raise TmsTransportError("TMS rate-limit wait exceeded the total time budget") from exc
+            try:
+                remaining = max(0.001, deadline - time.monotonic())
+                response = await asyncio.wait_for(
+                    self.client.request(verb, path, headers=request_headers, params=params, json=json),
+                    timeout=remaining,
+                )
+            except (httpx.TimeoutException, httpx.NetworkError, TimeoutError) as exc:
                 if is_write and not has_idempotency_key:
                     raise TmsUncertainWriteError() from exc
                 if attempt + 1 >= attempts:
                     if is_write:
                         raise TmsUncertainWriteError() from exc
                     raise TmsTransportError("TMS read failed after retry attempts") from exc
-                await self._backoff(attempt)
+                await self._backoff(attempt, deadline=deadline, is_write=is_write)
                 continue
 
             transient = response.status_code in TRANSIENT_STATUSES or 500 <= response.status_code < 600
@@ -118,7 +139,11 @@ class TmsTransport:
                         raise TmsUncertainWriteError()
                     raise TmsHttpError(response.status_code)
                 delay = retry_after_seconds(response.headers.get("Retry-After"))
-                await self.sleep(delay if delay is not None else self._backoff_delay(attempt))
+                await self._wait_with_budget(
+                    delay if delay is not None else self._backoff_delay(attempt),
+                    deadline=deadline,
+                    is_write=is_write,
+                )
                 continue
 
             if response.is_error:
@@ -127,8 +152,20 @@ class TmsTransport:
 
         raise TmsTransportError("TMS request ended without a response")
 
-    async def _backoff(self, attempt: int) -> None:
-        await self.sleep(self._backoff_delay(attempt))
+    async def _backoff(self, attempt: int, *, deadline: float, is_write: bool) -> None:
+        await self._wait_with_budget(self._backoff_delay(attempt), deadline=deadline, is_write=is_write)
+
+    async def _wait_with_budget(self, delay: float, *, deadline: float, is_write: bool) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if is_write:
+                raise TmsUncertainWriteError()
+            raise TmsTransportError("TMS request exceeded its total time budget")
+        await self.sleep(min(delay, remaining))
+        if delay >= remaining:
+            if is_write:
+                raise TmsUncertainWriteError()
+            raise TmsTransportError("TMS request exceeded its total time budget")
 
     def _backoff_delay(self, attempt: int) -> float:
         ceiling = self.base_delay_seconds * (2**attempt)

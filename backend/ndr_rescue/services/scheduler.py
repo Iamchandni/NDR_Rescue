@@ -13,6 +13,7 @@ from ndr_rescue.models import (
 )
 
 REMINDER_KIND = "first_no_response_reminder"
+DESK_ESCALATION_KIND = "desk_escalation_after_reminder"
 
 
 def schedule_first_reminder(
@@ -36,6 +37,28 @@ def schedule_first_reminder(
     job = ScheduledJob(
         conversation_id=conversation_id,
         kind=REMINDER_KIND,
+        due_at=due_at,
+        state="pending",
+    )
+    session.add(job)
+    session.flush()
+    return job
+
+
+def schedule_desk_escalation(
+    session: Session, conversation_id: UUID, due_at: datetime
+) -> ScheduledJob:
+    existing = session.scalar(
+        select(ScheduledJob).where(
+            ScheduledJob.conversation_id == conversation_id,
+            ScheduledJob.kind == DESK_ESCALATION_KIND,
+        )
+    )
+    if existing is not None:
+        return existing
+    job = ScheduledJob(
+        conversation_id=conversation_id,
+        kind=DESK_ESCALATION_KIND,
         due_at=due_at,
         state="pending",
     )
@@ -178,6 +201,49 @@ def queue_claimed_reminder(session: Session, job_id: UUID) -> bool:
     )
     job.state = "completed"
     job.claimed_until = None
+    return True
+
+
+def escalate_claimed_job(session: Session, job_id: UUID, now: datetime | None = None) -> bool:
+    current = now or datetime.now(timezone.utc)
+    job = session.scalar(select(ScheduledJob).where(ScheduledJob.id == job_id).with_for_update())
+    if job is None or job.state != "claimed" or job.kind != DESK_ESCALATION_KIND:
+        raise LookupError("Claimed desk escalation job not found")
+    conversation = session.scalar(
+        select(Conversation).where(Conversation.id == job.conversation_id).with_for_update()
+    )
+    job.state = "completed"
+    job.claimed_until = None
+    if (
+        conversation is None
+        or conversation.owner_mode.value != "ai"
+        or conversation.status == ConversationStatus.OPTED_OUT
+        or _is_suppressed(session, conversation)
+    ):
+        return False
+    inbound_count = session.scalar(
+        select(func.count())
+        .select_from(ConversationMessage)
+        .where(
+            ConversationMessage.conversation_id == conversation.id,
+            ConversationMessage.direction == "inbound",
+        )
+    )
+    if inbound_count:
+        return False
+    from ndr_rescue.models import OwnerMode
+    from ndr_rescue.services.timeline import append_timeline_event
+
+    conversation.status = ConversationStatus.ESCALATED
+    conversation.owner_mode = OwnerMode.PAUSED
+    append_timeline_event(
+        session,
+        tenant_id=conversation.tenant_id,
+        awb=conversation.awb,
+        event_type="escalated_after_single_reminder",
+        actor="scheduler",
+        payload={},
+    )
     return True
 
 

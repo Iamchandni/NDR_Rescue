@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 from datetime import date, datetime
+from uuid import uuid4
 import re
 import json
 
@@ -8,11 +9,23 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from ndr_rescue.db import Base
 from ndr_rescue import models  # noqa: F401
 from ndr_rescue.main import app
-from ndr_rescue.models import ConversationStatus, OperationState
+from ndr_rescue.models import (
+    Conversation,
+    ConversationMessage,
+    ConversationState,
+    ConversationStatus,
+    CustomerOptOut,
+    NdrEvent,
+    OperationState,
+    OwnerMode,
+)
 from ndr_rescue.tms.mock import MockTmsAdapter
 from ndr_rescue.ai.safety import PiiMasker
 from ndr_rescue.ai.service import SafeLanguageUnderstanding
@@ -22,6 +35,7 @@ from ndr_rescue.ai.openai_compatible import OpenAICompatibleProvider
 from ndr_rescue.ai.workflow import turn_workflow
 from ndr_rescue.config import Settings
 from ndr_rescue.messaging.templates import response_text
+from ndr_rescue.services.conversation_service import handle_customer_message
 from ndr_rescue.security import MessageCipher
 from ndr_rescue.identity import customer_identity_hash
 from ndr_rescue.evaluation import GoldCase, StructuredPrediction, evaluate
@@ -152,6 +166,29 @@ def test_read_retry_respects_retry_after() -> None:
         assert calls == 2
         assert delays == [2.0]
         assert limiter.calls == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status_code", [429, 500])
+def test_read_retries_429_and_500(status_code: int) -> None:
+    async def run() -> None:
+        calls = 0
+
+        def handler(_: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(status_code if calls == 1 else 200)
+
+        async def no_wait(_: float) -> None:
+            return None
+
+        client = httpx.AsyncClient(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handler))
+        transport = TmsTransport(client, _AllowLimiter(), "credential-hash", sleep=no_wait, jitter=lambda _a, _b: 0)
+        response = await transport.request("GET", "/read")
+        await client.aclose()
+        assert response.status_code == 200
+        assert calls == 2
 
     asyncio.run(run())
 
@@ -544,6 +581,97 @@ def test_message_encryption_and_customer_identity_hash() -> None:
     assert customer_identity_hash("tenant-a", "+919876543210", "secret") != customer_identity_hash(
         "tenant-b", "+919876543210", "secret"
     )
+
+
+def test_duplicate_customer_message_is_processed_once(monkeypatch) -> None:
+    from ndr_rescue.services import conversation_service
+
+    key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+    cipher = MessageCipher(key)
+    monkeypatch.setattr(conversation_service, "_cipher", lambda: cipher)
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    adapter = MockTmsAdapter(events={})
+    api_key = "duplicate-test-key"
+    tenant_id = adapter.tenant_for_api_key(api_key)
+    with Session(engine, expire_on_commit=False) as session:
+        event = NdrEvent(
+            tenant_id=tenant_id,
+            source_event_id="duplicate-test-ndr",
+            awb="duplicate-test-awb",
+            brand="test",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            occurred_at=datetime.now().astimezone(),
+            source_metadata={},
+        )
+        session.add(event)
+        session.flush()
+        conversation = Conversation(
+            id=uuid4(),
+            tenant_id=tenant_id,
+            ndr_event_id=event.id,
+            awb=event.awb,
+            brand=event.brand,
+            city="",
+            customer_identity_hash="identity-hash",
+            language="en",
+            owner_mode=OwnerMode.AI,
+        )
+        session.add(conversation)
+        session.flush()
+        session.add(
+            ConversationState(
+                conversation_id=conversation.id,
+                state="active",
+                reason_code=event.reason_code,
+                collected_fields_ciphertext=cipher.encrypt(
+                    "{}", associated_data=f"{tenant_id}:{conversation.id}:state".encode()
+                ),
+            )
+        )
+        session.commit()
+        with session.begin():
+            asyncio.run(
+                handle_customer_message(
+                    session,
+                    conversation=conversation,
+                    text="STOP",
+                    adapter=adapter,
+                    api_key=api_key,
+                    today_in_tms_timezone=date(2026, 12, 28),
+                )
+            )
+        state = session.get(ConversationState, conversation.id)
+        fields = conversation_service._load_fields(state, conversation)
+        assert fields.get("last_inbound_hash") == hashlib.sha256(b"STOP").hexdigest()
+        assert fields.get("last_inbound_at") is not None
+        assert (datetime.now().astimezone() - datetime.fromisoformat(fields["last_inbound_at"])).total_seconds() < 30
+        session.commit()
+        with session.begin():
+            asyncio.run(
+                handle_customer_message(
+                    session,
+                    conversation=conversation,
+                    text="STOP",
+                    adapter=adapter,
+                    api_key=api_key,
+                    today_in_tms_timezone=date(2026, 12, 28),
+                )
+            )
+        assert session.scalar(
+            select(func.count()).select_from(ConversationMessage).where(
+                ConversationMessage.conversation_id == conversation.id,
+                ConversationMessage.direction == "inbound",
+            )
+        ) == 1
+        assert session.scalar(select(func.count()).select_from(CustomerOptOut)) == 1
+        assert session.scalar(
+            select(func.count()).select_from(ConversationMessage).where(
+                ConversationMessage.conversation_id == conversation.id,
+                ConversationMessage.direction == "outbound",
+            )
+        ) == 0
+    engine.dispose()
 
 
 def test_mock_tms_scopes_identity_and_deduplicates_writes(tmp_path) -> None:

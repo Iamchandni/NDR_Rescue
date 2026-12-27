@@ -21,8 +21,22 @@ type ConversationDetail = {
   timeline: Array<{ sequence: number; type: string; actor: string; payload: Record<string, unknown>; created_at: string }>;
 };
 
+type Metrics = {
+  contacted?: number;
+  contacted_within_30m?: number;
+  resolved_count?: number;
+  rescued_count?: number;
+  rescued_percentage?: number | null;
+  median_resolution_minutes?: number | null;
+  rto_rate?: number | null;
+  reattempt_success_rate?: number | null;
+  llm_cost_inr_per_rescued?: number | null;
+  channel_cost_inr_per_rescued?: number | null;
+  cost_assumptions?: { llm_cost_per_customer_turn_inr?: number; channel_cost_per_outbound_message_inr?: number };
+};
+
 const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
-const filterNames = ["brand", "city", "reason", "language", "status"] as const;
+const filterNames = ["brand", "city", "reason", "language", "status", "needs_human"] as const;
 type FilterName = (typeof filterNames)[number];
 
 export default function App() {
@@ -31,7 +45,7 @@ export default function App() {
   const [apiStatus, setApiStatus] = useState("checking");
   const [items, setItems] = useState<InboxItem[]>([]);
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
-  const [filters, setFilters] = useState<Record<FilterName, string>>({ brand: "", city: "", reason: "", language: "", status: "" });
+  const [filters, setFilters] = useState<Record<FilterName, string>>({ brand: "", city: "", reason: "", language: "", status: "", needs_human: "" });
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -54,7 +68,9 @@ export default function App() {
   const refresh = useCallback(async () => {
     if (!token) return;
     const params = new URLSearchParams();
-    Object.entries(filters).forEach(([key, value]) => value && params.set(key, value));
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value) params.set(key, key === "needs_human" ? String(value === "true") : value);
+    });
     const [inbox, metrics] = await Promise.all([
       request(`/api/ops/inbox?${params.toString()}`),
       request("/api/ops/metrics"),
@@ -63,7 +79,7 @@ export default function App() {
     setMetrics(metrics);
   }, [filters, request, token]);
 
-  const [metrics, setMetrics] = useState<Record<string, number | string> | null>(null);
+  const [metrics, setMetrics] = useState<Metrics | null>(null);
 
   useEffect(() => {
     fetch(`${apiBase}/health/live`)
@@ -153,18 +169,20 @@ export default function App() {
       </section>
       {error && <div className="notice error" role="alert">{error}</div>}
       <section className="metric-grid" aria-label="Pilot metrics">
-        <Metric title="Conversations" value={metrics?.conversation_count ?? "—"} caption="Persisted records" />
-        <Metric title="Contacted within 30m" value={`${metrics?.contacted_within_30m ?? 0}/${metrics?.contact_sla_denominator ?? 0}`} caption="Current persisted NDR denominator" />
-        <Metric title="Verified outcomes" value={metrics?.verified_outcomes ?? "—"} caption="TMS/mock verification" />
-        <Metric title="RTO rate" value={metrics?.rto_rate ?? "—"} caption="Needs delivery outcome feed" />
-        <Metric title="Re-attempt success" value={metrics?.reattempt_success_rate ?? "—"} caption="Needs final delivery scans" />
-        <Metric title="Cost per rescue" value={metrics?.cost_per_rescued_inr ?? "—"} caption="Cost definition pending" />
+        <Metric title="Contacted" value={metrics?.contacted ?? 0} caption={`${metrics?.contacted_within_30m ?? 0} within 30 minutes; all NDR conversations are the denominator`} />
+        <Metric title="Resolved" value={metrics?.resolved_count ?? 0} caption="Conversations at a terminal outcome" />
+        <Metric title="Rescued" value={metrics?.rescued_percentage == null ? "?" : `${(metrics.rescued_percentage * 100).toFixed(1)}%`} caption={`${metrics?.rescued_count ?? 0} verified re-attempts, address fixes, or prepaid switches`} />
+        <Metric title="Median resolution" value={metrics?.median_resolution_minutes == null ? "?" : `${metrics.median_resolution_minutes.toFixed(1)} min`} caption="From NDR creation to terminal resolution" />
+        <Metric title="RTO rate" value={metrics?.rto_rate == null ? "?" : `${(metrics.rto_rate * 100).toFixed(1)}%`} caption="Needs final delivery outcome feed" />
+        <Metric title="Re-attempt success" value={metrics?.reattempt_success_rate == null ? "?" : `${(metrics.reattempt_success_rate * 100).toFixed(1)}%`} caption="Needs final delivery scans" />
+        <Metric title="LLM cost / rescued" value={metrics?.llm_cost_inr_per_rescued == null ? "?" : `?${metrics.llm_cost_inr_per_rescued.toFixed(2)}`} caption={`Assumed ?${metrics?.cost_assumptions?.llm_cost_per_customer_turn_inr ?? 0}/customer turn`} />
+        <Metric title="Channel cost / rescued" value={metrics?.channel_cost_inr_per_rescued == null ? "?" : `?${metrics.channel_cost_inr_per_rescued.toFixed(2)}`} caption={`Assumed ?${metrics?.cost_assumptions?.channel_cost_per_outbound_message_inr ?? 0}/message`} />
       </section>
-      <p className="metric-note">Counts are live database values; median resolution: {metrics?.median_resolution_minutes ?? "—"} minutes. Targets: contact &lt;30m, RTO &lt;24%, re-attempt success &gt;70%, median resolution &lt;2h, cost/rescue &lt;INR 10.</p>
+      <p className="metric-note">Rescued means a verified re-attempt, address fix, or prepaid switch. Costs use the displayed assumptions; the mock channel has no actual charge. RTO and re-attempt success need final delivery scans. Targets: contact &lt;30m, RTO &lt;24%, re-attempt success &gt;70%, median resolution &lt;2h, cost/rescue &lt;INR 10.</p>
       <section className="console-grid">
         <div className="inbox-panel panel">
           <div className="panel-heading"><div><p className="eyebrow">WORK QUEUE</p><h3>NDR inbox <span>{items.length}</span></h3></div><button className="icon-button" onClick={() => refresh().catch((reason: Error) => setError(reason.message))}>Refresh</button></div>
-          <div className="filters">{filterNames.map((name) => <input key={name} aria-label={`Filter by ${name}`} placeholder={name[0].toUpperCase() + name.slice(1)} value={filters[name]} onChange={(event) => setFilters({ ...filters, [name]: event.target.value })} />)}</div>
+          <div className="filters">{filterNames.map((name) => name === "needs_human" ? <select key={name} aria-label="Filter by needs human" value={filters[name]} onChange={(event) => setFilters({ ...filters, [name]: event.target.value })}><option value="">Any owner</option><option value="true">Needs human</option><option value="false">AI handling</option></select> : <input key={name} aria-label={`Filter by ${name}`} placeholder={name[0].toUpperCase() + name.slice(1)} value={filters[name]} onChange={(event) => setFilters({ ...filters, [name]: event.target.value })} />)}</div>
           <div className="inbox-list">
             {!token && <div className="empty-row">Connect with an operations token to load conversations.</div>}
             {token && items.length === 0 && <div className="empty-row">No matching conversations.</div>}

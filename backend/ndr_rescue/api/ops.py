@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ndr_rescue.config import get_settings
@@ -107,6 +107,7 @@ def inbox(
     reason: str | None = None,
     language: str | None = None,
     conversation_status: str | None = Query(default=None, alias="status"),
+    needs_human: bool | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
@@ -125,6 +126,16 @@ def inbox(
         query = query.where(Conversation.language == language)
     if conversation_status:
         query = query.where(Conversation.status == conversation_status)
+    if needs_human is True:
+        query = query.where(
+            (Conversation.owner_mode.in_((OwnerMode.HUMAN, OwnerMode.PAUSED)))
+            | (Conversation.status == ConversationStatus.ESCALATED)
+        )
+    elif needs_human is False:
+        query = query.where(
+            Conversation.owner_mode == OwnerMode.AI,
+            Conversation.status != ConversationStatus.ESCALATED,
+        )
     rows = session.execute(
         query.order_by(Conversation.updated_at.desc()).limit(limit).offset(offset)
     ).all()
@@ -488,6 +499,7 @@ def metrics(session: Db, principal: OpsUser) -> dict:
         if item.resolved_at is not None
     ]
     on_time = 0
+    contacted = 0
     for conversation in conversations:
         event = session.get(NdrEvent, conversation.ndr_event_id)
         first_sent = session.scalar(
@@ -501,22 +513,59 @@ def metrics(session: Db, principal: OpsUser) -> dict:
             .limit(1)
         )
         if event and first_sent:
+            contacted += 1
             elapsed = (first_sent - event.occurred_at).total_seconds()
             on_time += int(0 <= elapsed <= 30 * 60)
+    rescued_count = sum(
+        item.verified_at is not None and item.outcome in {"reattempt", "address_update", "prepaid"}
+        for item in outcomes
+    )
+    message_count = session.scalar(
+        select(func.count())
+        .select_from(ConversationMessage)
+        .join(Conversation, Conversation.id == ConversationMessage.conversation_id)
+        .where(Conversation.tenant_id == principal.tenant_id, ConversationMessage.direction == "outbound")
+    ) or 0
+    inbound_count = session.scalar(
+        select(func.count())
+        .select_from(ConversationMessage)
+        .join(Conversation, Conversation.id == ConversationMessage.conversation_id)
+        .where(Conversation.tenant_id == principal.tenant_id, ConversationMessage.direction == "inbound")
+    ) or 0
+    settings = get_settings()
+    llm_cost_per_rescue = (
+        inbound_count * settings.llm_cost_per_request_inr / rescued_count if rescued_count else None
+    )
+    channel_cost_per_rescue = (
+        message_count * settings.channel_cost_per_message_inr / rescued_count if rescued_count else None
+    )
     return {
         "conversation_count": len(conversations),
+        "contacted": contacted,
         "contacted_within_30m": on_time,
         "contact_sla_denominator": len(conversations),
         "resolved_count": sum(item.status == ConversationStatus.RESOLVED for item in conversations),
         "escalated_count": sum(item.status == ConversationStatus.ESCALATED for item in conversations),
         "verified_outcomes": sum(item.verified_at is not None for item in outcomes),
+        "rescued_count": rescued_count,
+        "rescued_percentage": rescued_count / len(conversations) if conversations else None,
         "rto_outcomes": sum(item.outcome == "rto" for item in outcomes),
         "reattempt_outcomes": sum(item.outcome == "reattempt" for item in outcomes),
         "rto_rate": None,
         "reattempt_success_rate": None,
-        "cost_per_rescued_inr": None,
+        "llm_cost_inr_per_rescued": llm_cost_per_rescue,
+        "channel_cost_inr_per_rescued": channel_cost_per_rescue,
+        "cost_per_rescued_inr": (
+            llm_cost_per_rescue + channel_cost_per_rescue
+            if llm_cost_per_rescue is not None and channel_cost_per_rescue is not None
+            else None
+        ),
         "median_resolution_minutes": statistics.median(resolution_times) if resolution_times else None,
-        "note": "RTO/re-attempt rates need shipment delivery outcomes; cost per rescue needs an agreed definition and cost records.",
+        "cost_assumptions": {
+            "llm_cost_per_customer_turn_inr": settings.llm_cost_per_request_inr,
+            "channel_cost_per_outbound_message_inr": settings.channel_cost_per_message_inr,
+        },
+        "note": "Rescued means a verified re-attempt, address fix, or prepaid switch. Cost assumes one LLM request per inbound turn and the configured channel price per outbound message. RTO and re-attempt success need final delivery scans.",
     }
 
 

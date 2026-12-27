@@ -14,7 +14,7 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("EVAL_HOOKS", "EVALUATION_MODE", "evaluation_mode"),
     )
-    database_url: str = "sqlite:///./data/ndr_rescue.db"
+    database_url: str = "sqlite:///./runtime/ndr_rescue.db"
     redis_url: str = ""
     api_host: str = "0.0.0.0"
     api_port: int = Field(default=8000, ge=1, le=65535)
@@ -26,12 +26,15 @@ class Settings(BaseSettings):
     tms_seed_file: str = ""
     mock_serviceable_pincodes: str = ""
     poll_interval_seconds: int = Field(default=60, ge=10, le=3600)
-    reminder_delay_minutes: int | None = Field(default=None, ge=1, le=10080)
+    reminder_delay_minutes: int = Field(default=30, ge=1, le=10080)
+    desk_escalation_delay_minutes: int = Field(default=60, ge=1, le=10080)
     mock_tms_timezone: str = "Asia/Kolkata"
     llm_base_url: str = ""
     llm_api_key: SecretStr = SecretStr("")
     llm_model: str = ""
     llm_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
+    llm_cost_per_request_inr: float = Field(default=0.05, ge=0)
+    channel_cost_per_message_inr: float = Field(default=0.20, ge=0)
 
 
 @lru_cache

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from ndr_rescue.config import get_settings
 from ndr_rescue.db import get_db
-from ndr_rescue.messaging.templates import response_text
+from ndr_rescue.messaging.templates import select_language
 from ndr_rescue.models import (
     Conversation,
     ConversationMessage,
@@ -21,6 +21,7 @@ from ndr_rescue.models import (
 )
 from ndr_rescue.security import MessageCipher
 from ndr_rescue.services.conversation_service import handle_customer_message, initial_message, store_message
+from ndr_rescue.services.scheduler import schedule_first_reminder
 from ndr_rescue.services.timeline import append_timeline_event
 from ndr_rescue.tms.credentials import load_api_key, store_mock_credential
 from ndr_rescue.tms.factory import get_tms_adapter
@@ -100,7 +101,7 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
                 brand=ndr.brand,
                 city=ndr.city,
                 customer_identity_hash=ndr.customer_identity_hash,
-                language=ndr.preferred_language,
+                language=select_language(ndr.preferred_language, ndr.city),
                 status=ConversationStatus.ACTIVE,
                 owner_mode=OwnerMode.AI,
             )
@@ -124,6 +125,11 @@ async def start_conversation(request: StartConversationRequest, session: Db) -> 
                 direction="outbound",
                 text=text,
                 status="sent",
+            )
+            schedule_first_reminder(
+                session,
+                conversation.id,
+                datetime.now(timezone.utc) + timedelta(minutes=get_settings().reminder_delay_minutes),
             )
             append_timeline_event(
                 session,

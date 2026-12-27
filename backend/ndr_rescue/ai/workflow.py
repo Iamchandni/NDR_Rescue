@@ -17,6 +17,7 @@ class TurnState(TypedDict, total=False):
     reason_code: str
     conversation_phase: str
     prior_language: str | None
+    address_field: str | None
     today: date
     now_local: Any
     context: ConversationContext
@@ -38,6 +39,7 @@ async def _extract(state: TurnState) -> dict[str, ExtractedTurn]:
         conversation_phase=state["conversation_phase"],
         prior_language=state.get("prior_language"),
         today=state["today"],
+        address_field=state.get("address_field"),
     )
     return {"turn": result}
 

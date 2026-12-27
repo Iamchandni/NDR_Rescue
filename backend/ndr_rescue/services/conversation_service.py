@@ -35,7 +35,7 @@ from ndr_rescue.models import (
 )
 from ndr_rescue.security import MessageCipher
 from ndr_rescue.tms.ledger import operation_keys
-from ndr_rescue.services.outbox import cancel_pending_outbound
+from ndr_rescue.services.outbox import cancel_pending_outbound, cancel_queued_reminder
 from ndr_rescue.services.scheduler import cancel_pending_jobs
 from ndr_rescue.services.timeline import append_timeline_event
 from ndr_rescue.tms.mock import MockTmsAdapter
@@ -127,6 +127,7 @@ async def handle_customer_message(
                 latest.body_ciphertext,
                 associated_data=f"{conversation.tenant_id}:{conversation.id}:{latest.id}".encode(),
             )
+        return None
 
     inbound = store_message(
         session,
@@ -136,6 +137,8 @@ async def handle_customer_message(
         text=text,
         status="received",
     )
+    cancel_pending_jobs(session, conversation.id)
+    cancel_queued_reminder(session, conversation.id)
     append_timeline_event(
         session,
         tenant_id=conversation.tenant_id,
@@ -147,7 +150,7 @@ async def handle_customer_message(
 
     controls = detect_customer_controls(text)
     if controls.stop:
-        reply = await _apply_opt_out(
+        await _apply_opt_out(
             session,
             conversation=conversation,
             adapter=adapter,
@@ -156,15 +159,7 @@ async def handle_customer_message(
         fields["last_inbound_hash"] = incoming_hash
         fields["last_inbound_at"] = datetime.now(timezone.utc).isoformat()
         _save_fields(session, state, conversation, fields)
-        store_message(
-            session,
-            conversation=conversation,
-            sender="ai",
-            direction="outbound",
-            text=reply,
-            status="sent",
-        )
-        return reply
+        return None
 
     if conversation.owner_mode != OwnerMode.AI or conversation.status in {
         ConversationStatus.RESOLVED,
@@ -205,6 +200,7 @@ async def handle_customer_message(
             "reason_code": state.reason_code,
             "conversation_phase": state.state,
             "prior_language": conversation.language,
+            "address_field": fields.get("expected_address_field"),
             "today": today_in_tms_timezone,
             "now_local": now_in_tms_timezone,
             "context": context,
@@ -219,6 +215,14 @@ async def handle_customer_message(
         conversation.language = turn.language
     serviceability = graph_result.get("pincode_serviceable")
     decision = graph_result["decision"]
+    fields["expected_address_field"] = {
+        "ask_address_line": "address_line",
+        "ask_landmark": "landmark",
+        "ask_pincode": "pincode",
+        "ask_serviceable_valid_pincode": "pincode",
+    }.get(decision.response_code)
+    if decision.response_code == "ask_serviceable_valid_pincode" and turn.pincode:
+        fields["last_rejected_pincode"] = turn.pincode
     fields.update(
         {
             "collected": context.collected,
@@ -266,6 +270,8 @@ async def handle_customer_message(
             conversation.owner_mode = OwnerMode.PAUSED
 
     reply = _confirmation_message(conversation.language, decision, fields) if reply_code == "confirm_proposed_outcome" else response_text(conversation.language, reply_code)
+    fields["last_response_code"] = reply_code
+    _save_fields(session, state, conversation, fields)
     store_message(
         session,
         conversation=conversation,
@@ -434,7 +440,7 @@ async def _apply_opt_out(
     conversation: Conversation,
     adapter: MockTmsAdapter,
     api_key: str,
-) -> str:
+) -> None:
     conversation.status = ConversationStatus.OPTED_OUT
     conversation.owner_mode = OwnerMode.CLOSED
     cancel_pending_jobs(session, conversation.id)
@@ -525,7 +531,6 @@ async def _apply_opt_out(
         actor="customer",
         payload={},
     )
-    return response_text(conversation.language, "opt_out_confirmed_once")
 
 
 def _load_fields(state: ConversationState, conversation: Conversation) -> dict:

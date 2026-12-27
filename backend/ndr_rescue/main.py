@@ -1,8 +1,12 @@
 import logging
+import asyncio
+import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from ndr_rescue.config import get_settings
@@ -24,7 +28,25 @@ async def lifespan(_: FastAPI):
     logger.info("application_start", extra={"environment": get_settings().app_env})
     if get_settings().database_url.startswith("sqlite"):
         Base.metadata.create_all(bind=get_engine())
+        with get_engine().begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER IF NOT EXISTS shipment_timeline_no_update "
+                "BEFORE UPDATE ON shipment_timeline_events BEGIN "
+                "SELECT RAISE(ABORT, 'shipment_timeline_events is append-only'); END"
+            )
+            connection.exec_driver_sql(
+                "CREATE TRIGGER IF NOT EXISTS shipment_timeline_no_delete "
+                "BEFORE DELETE ON shipment_timeline_events BEGIN "
+                "SELECT RAISE(ABORT, 'shipment_timeline_events is append-only'); END"
+            )
+    from ndr_rescue.worker import run_forever
+
+    worker_stop = threading.Event()
+    worker_task = asyncio.create_task(run_forever(worker_stop))
     yield
+    worker_stop.set()
+    worker_task.cancel()
+    await asyncio.gather(worker_task, return_exceptions=True)
     if get_engine.cache_info().currsize:
         get_engine().dispose()
 
@@ -45,6 +67,10 @@ app.add_middleware(
 app.include_router(operations_router)
 if get_settings().evaluation_mode:
     app.include_router(evaluation_router)
+
+static_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+if static_dir.is_dir():
+    app.mount("/", StaticFiles(directory=static_dir, html=True), name="web")
 
 
 @app.get("/health/live", tags=["health"])

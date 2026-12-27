@@ -19,9 +19,24 @@ class SafeLanguageUnderstanding:
         conversation_phase: str,
         prior_language: str | None,
         today: date | None = None,
+        address_field: str | None = None,
     ) -> ExtractedTurn:
         masked = self.masker.mask(message)
         local_fields = self.masker.extract_sensitive_fields_locally(message)
+        if address_field == "address_line" and not local_fields.address_line:
+            local_fields = local_fields.__class__(
+                address_line=message.strip(),
+                house_number=local_fields.house_number,
+                landmark=local_fields.landmark,
+                pincode=local_fields.pincode,
+            )
+        elif address_field == "landmark" and not local_fields.landmark:
+            local_fields = local_fields.__class__(
+                address_line=local_fields.address_line,
+                house_number=local_fields.house_number,
+                landmark=message.strip(),
+                pincode=local_fields.pincode,
+            )
         address_collection = reason_code == "ADDRESS_ISSUE"
         address_in_message = any(
             (local_fields.address_line, local_fields.house_number, local_fields.landmark, local_fields.pincode)

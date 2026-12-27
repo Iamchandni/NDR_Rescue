@@ -1,10 +1,10 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ndr_rescue.config import get_settings
-from ndr_rescue.messaging.templates import response_text
+from ndr_rescue.messaging.templates import select_language
 from ndr_rescue.models import (
     Conversation,
     ConversationState,
@@ -14,7 +14,6 @@ from ndr_rescue.models import (
 )
 from ndr_rescue.security import MessageCipher
 from ndr_rescue.services.conversation_service import initial_message, store_message
-from ndr_rescue.services.scheduler import schedule_first_reminder
 from ndr_rescue.services.timeline import append_timeline_event
 from ndr_rescue.tms.mock import MockTmsAdapter
 
@@ -79,7 +78,7 @@ async def ingest_all_pages(
                 brand=record.brand,
                 city=record.city,
                 customer_identity_hash=record.customer_identity_hash,
-                language=record.preferred_language,
+                language=select_language(record.preferred_language, record.city),
                 status=ConversationStatus.OUTREACH_PENDING,
                 owner_mode=OwnerMode.AI,
             )
@@ -105,12 +104,6 @@ async def ingest_all_pages(
                 status="queued",
                 idempotency_key=f"initial:{conversation.id}",
             )
-            if settings.reminder_delay_minutes is not None:
-                schedule_first_reminder(
-                    session,
-                    conversation.id,
-                    current + timedelta(minutes=settings.reminder_delay_minutes),
-                )
             append_timeline_event(
                 session,
                 tenant_id=tenant_id,
