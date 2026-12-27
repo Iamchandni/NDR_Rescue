@@ -1,6 +1,6 @@
 # Dellivery NDR Rescue
 
-Single-service FastAPI pilot with a React console served by FastAPI, SQLite persistence, a LangGraph workflow, and a live Dellivery TMS sandbox adapter. `render.yaml` describes a public Render web service. It has not been deployed and there is no live app URL yet.
+Single-service FastAPI pilot with a React console served by FastAPI, SQLite persistence, a LangGraph workflow, and a live Dellivery TMS sandbox adapter. The public Render URL is [https://ndr-rescue-u0mu.onrender.com/](https://ndr-rescue-u0mu.onrender.com/). Root assets and health endpoints have returned 200 in HTTP checks. The hosted ops login still needs a test-only token/tenant configuration; the local token currently gets 401 from the hosted ops API.
 
 ## Setup
 
@@ -9,7 +9,7 @@ Requirements for local use: Python 3.12. Docker builds the frontend with Node 22
 1. Copy `.env.example` to `.env` and keep `.env` private. Keep the supplied `data/` pack local; it is git-ignored and is not copied into the deployment image.
 2. Set `TMS_MODE=live`, `DELLIVERY_TMS_KEY`, `TMS_BASE_URL`, and `CHANNEL_MODE=disabled` for the current sandbox setup. Generate a fresh 32-byte URL-safe base64 `MESSAGE_ENCRYPTION_KEY`, a separate random `CUSTOMER_IDENTITY_HMAC_KEY`, and a random bearer token for `OPS_TOKENS`.
 3. For a local Docker run, use `docker compose up --build`. The console and API share port 8000. SQLite uses `runtime_data`.
-4. For Render, create a Blueprint from `render.yaml`, supply the four secret values when prompted, and deploy from the connected repository. The blueprint uses one instance and a persistent SQLite disk. Render persistent disks require a paid compute plan; creating the service can incur charges. Review [Render persistent disk behavior](https://render.com/docs/disks) before creating the service. This repo has no connected Render account or Git remote, so publishing has not been performed.
+4. The Render service is already public. Its Blueprint is in `render.yaml`; the service uses one instance and a persistent SQLite disk. Review [Render persistent disk behavior](https://render.com/docs/disks) before changing the service configuration.
 
 `/health/live` is liveness; `/health/ready` checks the database. API docs are at `/docs`. The static console first opens without a token; its operations APIs require a bearer token.
 
@@ -22,7 +22,7 @@ There is no username/password login endpoint. The console accepts a bearer token
 | Local or deployed ops-admin test | Set `OPS_TOKENS` to `token|ops_admin|local-admin|tenant-id`, then enter `token` in the console. Use a newly generated token; do not reuse or publish one. |
 | Read-only/agent role | Set a separate entry `token|ops_agent|agent-name|tenant-id`; use that entry's token in the console. |
 
-For live TMS mode, `tenant-id` is `LiveTmsAdapter.tenant_for_api_key(DELLIVERY_TMS_KEY)`. The local `.env` has a generated admin token scoped to its configured TMS key. No test token is committed to this public repository.
+For live TMS mode, `tenant-id` is `LiveTmsAdapter.tenant_for_api_key(DELLIVERY_TMS_KEY)`. The public service does not yet accept the local `.env` token (hosted ops API returned 401). Add the token to Render's `OPS_TOKENS` environment variable and redeploy. Use a dedicated synthetic-data TMS tenant before publishing a shared demo login; do not expose a token that can read real shipment/customer records. No test token is committed to this public repository.
 
 ## Feature status
 
@@ -35,10 +35,10 @@ For live TMS mode, `tenant-id` is `LiveTmsAdapter.tenant_for_api_key(DELLIVERY_T
 | Ops console | Inbox filters, conversation/timeline, metrics, takeover/release and authenticated API |
 | Customer channel | Disabled. No WhatsApp/provider credentials or inbound webhook are configured; no customer delivery is claimed |
 | Evaluation hooks | Disabled by default; `EVAL_HOOKS=1` exposes the exact endpoints below. Use mock mode for the local harness |
-| Web deployment | Render Blueprint prepared; not deployed; incognito URL is not yet available |
+| Web deployment | Public Render URL available; root/assets/health checks pass; ops test login and browser-based incognito check remain |
 | Build checks | Python tests and Vite production build pass; Docker image build remains unverified because Docker daemon is unavailable |
 
-Latest verified test run: `python -m pytest -q` with `TMS_MODE=mock` and `CHANNEL_MODE=disabled`: **40 passed, 1 skipped**. The Vite production build passes, and a local static/API smoke check returned `/` 200, `/health/ready` 200, and unauthenticated `/api/ops/inbox` 401. `python -m eval.run`: 300/300 predictions, 67.7% action accuracy, 0 safety failures, 0 duplicate-write failures. Address-line and landmark accuracy are 23.6%; pincode accuracy is 36.4%. The skipped test needs `TEST_DATABASE_URL`.
+Latest verified test run: `python -m pytest -q` with `TMS_MODE=mock` and `CHANNEL_MODE=disabled`: **40 passed, 1 skipped**. The Vite production build passes; local static/API smoke returned `/` 200 and `/health/ready` 200. Hosted root, assets, `/health/live`, and `/health/ready` return 200; authenticated hosted ops access is not yet verified. `python -m eval.run`: 300/300 predictions, 67.7% action accuracy, 0 safety failures, 0 duplicate-write failures. Address-line and landmark accuracy are 23.6%; pincode accuracy is 36.4%. The skipped test needs `TEST_DATABASE_URL`.
 
 ## AI usage log
 

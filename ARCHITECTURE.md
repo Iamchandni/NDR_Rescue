@@ -104,4 +104,4 @@ The external TMS paths and app endpoints are listed verbatim in [README.md](READ
 
 ## Deployment state
 
-`render.yaml` configures the Docker service, `/health/ready` health check, one persistent runtime disk, live TMS mode, and dashboard prompts for secrets. The Blueprint has not been applied: this workspace has no connected Render account or Git remote. The TMS sandbox has been exercised with synthetic records, but no user-facing web URL or incognito-browser verification exists yet.
+`render.yaml` configures the Docker service, `/health/ready` health check, one persistent runtime disk, live TMS mode, and secret environment values. The public service is at [https://ndr-rescue-u0mu.onrender.com/](https://ndr-rescue-u0mu.onrender.com/); root, JS/CSS assets, liveness, and readiness returned 200. The hosted ops API returns 401 for the local `.env` token, so shared demo login is still pending. Use a dedicated synthetic-data TMS tenant before providing a public ops token. No browser-based incognito test has been run.

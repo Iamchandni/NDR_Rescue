@@ -11,7 +11,7 @@ Application work through the local pilot is implemented against SQLite and the v
 | 2. TMS and ingestion | Verified live adapter, per-key limiter/client, operation ledger, persisted poll cursor, mock adapter | Synthetic write/readback checks pass; live customer ingest is not running unattended |
 | 3. Conversations and safety | Deterministic policy, local extraction, masking, templates, STOP, takeover | Live TMS actions enabled; customer channel disabled; masking recall not established over the full corpus |
 | 4. Console and evaluation | Operations API/UI, evaluation hooks, fixed-clock replay and structured scorer | 300-case replay ran: 67.7% action accuracy; 0 safety and duplicate-write failures; address field accuracy remains low |
-| 5. Verification and pilot readiness | Tests, Docker single-service packaging, Render Blueprint, runbook and gap documentation | Vite build passes; Docker runtime and public deployment await hosting account/repo connection |
+| 5. Verification and pilot readiness | Tests, Docker single-service packaging, Render Blueprint, runbook and gap documentation | Public Render root/assets/health pass; hosted ops login and incognito-browser checks remain |
 
 ## Phase 0: contract and artifact review (source review and sandbox contract verified)
 
@@ -90,7 +90,7 @@ Application work through the local pilot is implemented against SQLite and the v
 - Tests cover policy, multilingual local extraction, STOP/confirmation, serviceability, mock pagination/idempotency, transient HTTP errors and total budget, PII masking, auth, evaluation, pagination resume, and opt-out suppression. Current suite result is 40 passed, 1 skipped.
 - The fixed-clock replay covers all 300 records; exact metrics are printed and saved by `python -m eval.run`. Address-field extraction remains a material accuracy gap.
 - `docker compose config --quiet` passes. Vite production build and local static/API smoke check pass. Docker build/runtime remain unverified because the local Docker daemon is unavailable.
-- Render deployment is prepared in `render.yaml` but not applied: no Git remote or connected hosting account is configured. Customer channel remains disabled; no provider account was supplied.
+- Render URL is live at `https://ndr-rescue-u0mu.onrender.com/`; root, JS/CSS assets, liveness, and readiness return 200. The local ops token returns 401 on the hosted API, so hosted test login is pending. Customer channel remains disabled; no provider account was supplied.
 
 ## Acceptance criteria
 
@@ -103,4 +103,4 @@ Application work through the local pilot is implemented against SQLite and the v
 
 ## Current gaps
 
-The sandbox contract was probed with the configured key. NDR pages are wrapped in `data/page/per_page/total/next_page`; shipment state includes status, payment mode, next attempt, address, opt-out, and timeline. Synthetic write/readback checks verified re-attempt, address, prepaid (including its payment link), RTO, and opt-out. Local `.env` selects live sandbox mode. Customer delivery still needs a WhatsApp/channel provider and account credentials. Docker image execution and a public incognito URL are not verified. Render account access and a Git remote are needed to publish.
+The sandbox contract was probed with the configured key. NDR pages are wrapped in `data/page/per_page/total/next_page`; shipment state includes status, payment mode, next attempt, address, opt-out, and timeline. Synthetic write/readback checks verified re-attempt, address, prepaid (including its payment link), RTO, and opt-out. The public Render URL is live and its root/assets/health respond successfully. Hosted ops authentication still needs a matching test token scoped to a dedicated synthetic-data tenant. Customer delivery still needs a WhatsApp/channel provider and account credentials. Docker image execution and browser-based incognito verification remain open.
