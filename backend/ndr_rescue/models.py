@@ -1,4 +1,4 @@
-import enum
+﻿import enum
 import uuid
 from datetime import datetime
 
@@ -9,14 +9,15 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     LargeBinary,
     String,
     Text,
+    Uuid,
     UniqueConstraint,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ndr_rescue.db import Base
@@ -57,7 +58,7 @@ class OperationState(str, enum.Enum):
 
 
 class BaseRow:
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -69,9 +70,9 @@ class BrandConfig(Base, BaseRow):
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     brand: Mapped[str] = mapped_column(String(160), nullable=False)
-    enabled_actions: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    supported_languages: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    tone_config: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    enabled_actions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    supported_languages: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    tone_config: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
@@ -100,7 +101,7 @@ class NdrEvent(Base, BaseRow):
     brand: Mapped[str] = mapped_column(String(160), nullable=False)
     reason_code: Mapped[str] = mapped_column(String(80), nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    source_metadata: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    source_metadata: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
 class Conversation(Base, BaseRow):
@@ -113,7 +114,7 @@ class Conversation(Base, BaseRow):
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     ndr_event_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("ndr_events.id", ondelete="RESTRICT"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("ndr_events.id", ondelete="RESTRICT"), nullable=False
     )
     awb: Mapped[str] = mapped_column(String(160), nullable=False)
     brand: Mapped[str] = mapped_column(String(160), nullable=False)
@@ -141,7 +142,7 @@ class ConversationMessage(Base, BaseRow):
     )
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
     )
     direction: Mapped[str] = mapped_column(String(16), nullable=False)
     sender: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -159,7 +160,7 @@ class ConversationState(Base):
     __tablename__ = "conversation_states"
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), primary_key=True
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), primary_key=True
     )
     state: Mapped[str] = mapped_column(String(48), nullable=False, default="new")
     reason_code: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -180,7 +181,7 @@ class TmsOperation(Base, BaseRow):
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT")
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT")
     )
     awb: Mapped[str] = mapped_column(String(160), nullable=False)
     operation_type: Mapped[str] = mapped_column(String(48), nullable=False)
@@ -194,7 +195,7 @@ class TmsOperation(Base, BaseRow):
     lease_owner: Mapped[str | None] = mapped_column(String(160))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     tms_reference: Mapped[str | None] = mapped_column(String(200))
-    response_metadata: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    response_metadata: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     error_code: Mapped[str | None] = mapped_column(String(100))
 
 
@@ -203,10 +204,10 @@ class ShipmentOutcome(Base, BaseRow):
     __table_args__ = (UniqueConstraint("conversation_id", name="uq_outcome_conversation"),)
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
     )
     operation_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tms_operations.id", ondelete="RESTRICT")
+        Uuid(as_uuid=True), ForeignKey("tms_operations.id", ondelete="RESTRICT")
     )
     outcome: Mapped[str] = mapped_column(String(48), nullable=False)
     details_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
@@ -226,7 +227,7 @@ class ShipmentTimelineEvent(Base, BaseRow):
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     actor: Mapped[str] = mapped_column(String(48), nullable=False)
-    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
 class CustomerOptOut(Base, BaseRow):
@@ -239,7 +240,7 @@ class CustomerOptOut(Base, BaseRow):
     identity_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     scope: Mapped[str] = mapped_column(String(48), nullable=False, default="all_automated")
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT")
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT")
     )
 
 
@@ -251,11 +252,12 @@ class HumanAgentAssignment(Base, BaseRow):
             "conversation_id",
             unique=True,
             postgresql_where=text("released_at IS NULL"),
+            sqlite_where=text("released_at IS NULL"),
         ),
     )
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
     )
     agent_id: Mapped[str] = mapped_column(String(160), nullable=False)
     reason: Mapped[str] = mapped_column(String(200), nullable=False)
@@ -270,7 +272,7 @@ class ScheduledJob(Base, BaseRow):
     )
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="RESTRICT"), nullable=False
     )
     kind: Mapped[str] = mapped_column(String(48), nullable=False)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -284,9 +286,9 @@ class EvaluationRun(Base, BaseRow):
     __tablename__ = "evaluation_runs"
 
     dataset_hash: Mapped[str] = mapped_column(String(128), nullable=False)
-    config: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    config: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    aggregate_metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    aggregate_metrics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     report_path: Mapped[str | None] = mapped_column(Text)
 
 
@@ -298,9 +300,11 @@ class EvaluationCaseResult(Base, BaseRow):
     )
 
     run_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("evaluation_runs.id", ondelete="CASCADE"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("evaluation_runs.id", ondelete="CASCADE"), nullable=False
     )
     case_id: Mapped[str] = mapped_column(String(160), nullable=False)
     gold_outcome_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     predicted_outcome_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    metric_results: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    metric_results: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+

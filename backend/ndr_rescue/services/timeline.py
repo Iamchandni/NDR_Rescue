@@ -15,9 +15,10 @@ def append_timeline_event(
     actor: str,
     payload: dict[str, Any] | None = None,
 ) -> ShipmentTimelineEvent:
-    session.execute(
-        select(func.pg_advisory_xact_lock(func.hashtext(f"{tenant_id}\0{awb}")))
-    )
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(f"{tenant_id}\0{awb}")))
+        )
     last_sequence = session.scalar(
         select(func.max(ShipmentTimelineEvent.sequence)).where(
             ShipmentTimelineEvent.tenant_id == tenant_id,

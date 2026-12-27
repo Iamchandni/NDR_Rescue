@@ -11,8 +11,8 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     evaluation_mode: bool = False
-    database_url: str = "postgresql+psycopg://ndr:ndr_local_only@localhost:5432/ndr_rescue"
-    redis_url: str = "redis://localhost:6379/0"
+    database_url: str = "sqlite:///./data/ndr_rescue.db"
+    redis_url: str = ""
     api_host: str = "0.0.0.0"
     api_port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = "INFO"

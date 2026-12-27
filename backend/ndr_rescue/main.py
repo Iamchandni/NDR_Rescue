@@ -7,6 +7,8 @@ from sqlalchemy import text
 
 from ndr_rescue.config import get_settings
 from ndr_rescue.db import get_engine
+from ndr_rescue.db import Base
+from ndr_rescue import models  # noqa: F401
 from ndr_rescue.api.ops import router as operations_router
 from ndr_rescue.api.evaluation import router as evaluation_router
 
@@ -20,6 +22,8 @@ logger = logging.getLogger("ndr_rescue")
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info("application_start", extra={"environment": get_settings().app_env})
+    if get_settings().database_url.startswith("sqlite"):
+        Base.metadata.create_all(bind=get_engine())
     yield
     if get_engine.cache_info().currsize:
         get_engine().dispose()
